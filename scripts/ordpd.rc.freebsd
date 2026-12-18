@@ -1,0 +1,32 @@
+#!/bin/sh
+#
+# PROVIDE: ordpd
+# REQUIRE: NETWORKING LOGIN
+# KEYWORD: shutdown
+#
+# Install on FreeBSD:
+#   cp scripts/ordpd.rc.freebsd /usr/local/etc/rc.d/ordpd
+#   chmod 755 /usr/local/etc/rc.d/ordpd
+#   sysrc ordpd_enable="YES"
+#   service ordpd start
+#
+# Optional rc.conf knobs:
+#   ordpd_flags="-l 0.0.0.0:3389"
+#   ordpd_bin="/usr/local/bin/ordpd"
+
+. /etc/rc.subr
+
+name="ordpd"
+rcvar="ordpd_enable"
+
+load_rc_config "$name"
+
+: ${ordpd_enable:="NO"}
+: ${ordpd_bin:="/usr/local/bin/ordpd"}
+: ${ordpd_flags:="-l 0.0.0.0:3389"}
+
+pidfile="/var/run/ordpd.pid"
+command="/usr/sbin/daemon"
+command_args="-f -P ${pidfile} -t ${name} -T ${name} ${ordpd_bin} ${ordpd_flags}"
+
+run_rc_command "$1"

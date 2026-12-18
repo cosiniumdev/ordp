@@ -1,0 +1,6 @@
+.lib
+/ordp
+/ordpd
+web/ordp.wasm
+web/odin.js
+web/ordp_icon.png

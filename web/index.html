@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ordp-wasm</title>
+<link rel="icon" type="image/png" href="ordp_icon.png">
+<style>
+  :root {
+    --bg: #16171d;
+    --panel: #1c1d24;
+    --border: #303340;
+    --input: #131419;
+    --accent: #2d7ff9;
+    --text: #eceff6;
+    --muted: #9aa2b4;
+    --danger: #d9534f;
+    --ok: #2eb85c;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  #connect-view {
+    display: flex; align-items: center; justify-content: center;
+    width: 100%; height: 100%;
+  }
+  .card {
+    width: 400px; padding: 24px; border-radius: 10px;
+    background: var(--panel); border: 1px solid var(--border);
+    box-shadow: 0 20px 50px rgba(0,0,0,0.45);
+  }
+  .card-hdr {
+    display: flex; align-items: center; gap: 14px; margin-bottom: 18px;
+  }
+  .card-hdr img { width: 48px; height: 48px; }
+  .card-hdr h1 { font-size: 20px; font-weight: 600; }
+  .card-hdr p { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .field { margin-bottom: 12px; }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+  .field input {
+    width: 100%; padding: 8px 10px; border-radius: 6px;
+    background: var(--input); border: 1px solid var(--border);
+    color: var(--text); font-size: 14px; outline: none;
+  }
+  .field input:focus { border-color: var(--accent); }
+  .row { display: flex; gap: 10px; }
+  .row .field { flex: 1; }
+  #err-box {
+    display: none; margin-bottom: 12px; padding: 8px 10px; border-radius: 6px;
+    background: rgba(217, 83, 79, 0.16); border: 1px solid rgba(217, 83, 79, 0.5);
+    color: #ffb3b3; font-size: 12px;
+  }
+  button.primary {
+    width: 100%; padding: 10px; border: none; border-radius: 6px;
+    background: var(--accent); color: #fff; font-size: 14px; font-weight: 600;
+    cursor: pointer; margin-top: 6px;
+  }
+  button.primary:disabled { opacity: 0.55; cursor: default; }
+
+  #session-view {
+    display: none; flex-direction: column; width: 100%; height: 100%;
+  }
+  #topbar {
+    height: 36px; flex: 0 0 36px; display: flex; align-items: center;
+    justify-content: space-between; padding: 0 10px;
+    background: #1a1c24; border-bottom: 1px solid var(--border);
+    user-select: none;
+  }
+  .top-left, .top-right { display: flex; align-items: center; gap: 8px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 6px; background: #1e4278;
+    font-size: 12px; font-weight: 500;
+  }
+  .meta { font-size: 12px; color: var(--muted); }
+  .tbtn {
+    padding: 4px 10px; border-radius: 5px; border: none;
+    background: #282b36; color: var(--text); font-size: 12px; cursor: pointer;
+  }
+  .tbtn:hover { background: #343848; }
+  .tbtn.active { background: #602830; }
+  .tbtn.danger { background: #5a252b; }
+  .tbtn.danger:hover { background: #753038; }
+
+  #viewport {
+    flex: 1; position: relative; background: #000;
+    display: flex; align-items: center; justify-content: center; overflow: hidden;
+  }
+  #rdp-canvas {
+    display: block; max-width: 100%; max-height: 100%;
+    outline: none; cursor: default;
+  }
+</style>
+</head>
+<body>
+
+<div id="connect-view">
+  <form class="card" id="connect-form">
+    <div class="card-hdr">
+      <img src="ordp_icon.png" alt="ordp">
+      <div>
+        <h1>ordp-wasm</h1>
+        <p>Odin WebAssembly RDP Client (WebCodecs)</p>
+      </div>
+    </div>
+    <div id="err-box"></div>
+    <div class="row">
+      <div class="field" style="flex: 2.3">
+        <label for="host">Host</label>
+        <input id="host" type="text" placeholder="w11evm or 192.168.1.10" required autocomplete="off">
+      </div>
+      <div class="field" style="flex: 0.9">
+        <label for="port">Port</label>
+        <input id="port" type="number" value="3389" min="1" max="65535">
+      </div>
+    </div>
+    <div class="field">
+      <label for="user">Username</label>
+      <input id="user" type="text" placeholder="username" required autocomplete="username">
+    </div>
+    <div class="field">
+      <label for="pass">Password</label>
+      <input id="pass" type="password" placeholder="password" autocomplete="current-password">
+    </div>
+    <div class="field">
+      <label for="domain">Domain (optional)</label>
+      <input id="domain" type="text" placeholder="WORKGROUP" autocomplete="off">
+    </div>
+    <button class="primary" id="connect-btn" type="submit">Connect</button>
+  </form>
+</div>
+
+<div id="session-view">
+  <div id="topbar">
+    <div class="top-left">
+      <span class="badge" id="session-label">ordp</span>
+      <span class="meta" id="session-meta">Connecting...</span>
+    </div>
+    <div class="top-right">
+      <button class="tbtn" id="btn-mute" type="button">Audio: ON</button>
+      <button class="tbtn" id="btn-fs" type="button">Fullscreen</button>
+      <button class="tbtn danger" id="btn-disc" type="button">Disconnect</button>
+    </div>
+  </div>
+  <div id="viewport">
+    <canvas id="rdp-canvas" tabindex="0"></canvas>
+  </div>
+</div>
+
+<script src="odin.js"></script>
+<script src="ordp-web.js"></script>
+</body>
+</html>
