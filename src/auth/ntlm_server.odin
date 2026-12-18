@@ -1,3 +1,4 @@
+#+build !js
 package auth
 
 import "core:crypto"
@@ -158,8 +159,8 @@ ntlm_store_load :: proc(path: string, allocator := context.allocator) -> (store:
 		if len(user) == 0 || len(hex_str) != 32 {
 			continue
 		}
-		decoded, dec_ok := hex.decode(transmute([]u8)hex_str, context.temp_allocator)
-		if !dec_ok || len(decoded) != 16 {
+		decoded, dec_err := hex.decode(transmute([]u8)hex_str, context.temp_allocator)
+		if dec_err != nil || len(decoded) != 16 {
 			continue
 		}
 		key: [16]u8

@@ -1,3 +1,4 @@
+#+build !js
 package auth
 
 import "core:crypto"
