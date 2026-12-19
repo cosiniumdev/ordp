@@ -381,7 +381,10 @@ client_process_pdu :: proc(
 
 	switch msg_type {
 	case SNDC_FORMATS:
-		return res, handle_server_formats(cl, body, &res, allocator)
+		// Assign err first: in `return res, f(&res)` the compiler can copy res
+		// before the call fills it, and then the reply is lost.
+		err = handle_server_formats(cl, body, &res, allocator)
+		return res, err
 
 	case SNDC_TRAINING:
 		if len(body) < 4 {

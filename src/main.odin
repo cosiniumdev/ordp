@@ -6,6 +6,7 @@ import "core:os"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "core:sys/posix"
 import "core:time"
 import "audio"
 import "auth"
@@ -1405,6 +1406,11 @@ session_pump_and_dispatch :: proc(s: ^Session, app: ^App) -> (alive: bool, got_b
 											s.graceful_close = false
 											s.reconnect_auto = err_code != pdu.ERRINFO_DISCONNECTED_BY_OTHERCONNECTION &&
 											                   err_code != pdu.ERRINFO_SERVER_FRESH_CRED_REQUIRED
+											if err_code == pdu.ERRINFO_DISCONNECTED_BY_OTHERCONNECTION ||
+											   err_code == pdu.ERRINFO_SERVER_FRESH_CRED_REQUIRED ||
+											   err_code >= 0x1000 {
+												s.arc_cookie.valid = false
+											}
 											if len(s.disconnect_reason) > 0 {
 												delete(s.disconnect_reason)
 											}
@@ -1820,7 +1826,8 @@ app_build_diag_snapshot :: proc(cw: ^Client_Window, s: ^Session) -> display.Diag
 ARC_MAX_AUTO_RETRIES :: 5
 
 session_enter_reconnect :: proc(s: ^Session, app: ^App, cw: ^Client_Window) {
-	session_release_keys(s)
+	// Clear local pressed-key tracking without writing to the already-closed socket.
+	_ = display.display_release_all_keys(&s.disp, context.temp_allocator)
 	tls.transport_close(&s.tr)
 	if app.mic_owner == s && app.audio_inited {
 		audio.recorder_close(&app.audio_recorder)
@@ -1848,8 +1855,12 @@ session_enter_reconnect :: proc(s: ^Session, app: ^App, cw: ^Client_Window) {
 }
 
 session_attempt_reconnect :: proc(s: ^Session, app: ^App, cw: ^Client_Window) -> bool {
+	use_arc := s.arc_cookie.valid
+	// Consume the cookie so a server-side post-handshake rejection (e.g. SetErrorInfo 0x112f)
+	// never loops with a stale cookie; Windows issues a fresh cookie once the session is active.
+	s.arc_cookie.valid = false
 	arc_cs_pkt: []u8 = nil
-	if s.arc_cookie.valid {
+	if use_arc {
 		zero_rand: [16]u8
 		verifier := auth.hmac_md5(s.arc_cookie.random_bits[:], zero_rand[:])
 		arc_cs_pkt = pdu.encode_arc_cs_packet(s.arc_cookie, verifier, context.temp_allocator)
@@ -1857,7 +1868,7 @@ session_attempt_reconnect :: proc(s: ^Session, app: ^App, cw: ^Client_Window) ->
 
 	attempt_num := s.reconnect_attempt + 1
 	fmt.printf("[arc] (%s) reconnecting (attempt %d, arc_cookie=%v)...\n",
-		s.label, attempt_num, s.arc_cookie.valid)
+		s.label, attempt_num, use_arc)
 
 	pw_str := string(s.session_pw)
 	fresh, ok, auth_failed, err_msg := session_connect(
@@ -1865,8 +1876,7 @@ session_attempt_reconnect :: proc(s: ^Session, app: ^App, cw: ^Client_Window) ->
 		arc_cs_pkt, s.disp.width, s.disp.height, s.desktop_scale,
 	)
 	// If ARC cookie was rejected/expired, retry once with a fresh CredSSP logon (no ARC cookie).
-	if !ok && auth_failed && s.arc_cookie.valid {
-		s.arc_cookie.valid = false
+	if !ok && auth_failed && use_arc {
 		fresh, ok, auth_failed, err_msg = session_connect(
 			app, s.profile, pw_str, s.verbose, 1.0,
 			nil, s.disp.width, s.disp.height, s.desktop_scale,
@@ -1912,6 +1922,8 @@ session_attempt_reconnect :: proc(s: ^Session, app: ^App, cw: ^Client_Window) ->
 		s.rdpdr_svc = dvc.svc_reassembler_init()
 		egfx.zgfx_destroy(&s.zgfx)
 		s.zgfx = egfx.zgfx_init()
+		s.disp.in_egfx_frame = false
+		display.display_reset_graphics(&s.disp, s.disp.width, s.disp.height)
 
 		s.has_egfx_dvc = false
 		s.has_disp_dvc = false
@@ -2154,6 +2166,10 @@ parse_cli_host_port :: proc(raw: string) -> (host: string, port: u16, has_port: 
 }
 
 main :: proc() {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		// Ignore SIGPIPE so closing or writing to a dropped TLS socket never terminates the client.
+		_ = posix.signal(.SIGPIPE, cast(proc "c" (posix.Signal))posix.SIG_IGN)
+	}
 	positional := make([dynamic]string, 0, 4, context.temp_allocator)
 	profile_flag := ""
 	username_flag := ""
