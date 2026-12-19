@@ -2,6 +2,7 @@ package display
 
 import "core:c"
 import "core:fmt"
+import "core:math"
 import "core:mem"
 import "core:strings"
 import sdl "vendor:sdl3"
@@ -336,7 +337,7 @@ display_set_cursor_cached :: proc(d: ^Display, cache_index: u16) {
 	}
 }
 
-display_set_cursor_shape :: proc(d: ^Display, ps: pdu.Pointer_Shape) {
+display_set_cursor_shape :: proc(d: ^Display, ps: pdu.Pointer_Shape, desktop_scale: u32 = 100) {
 	w := int(ps.width)
 	h := int(ps.height)
 	if w <= 0 || h <= 0 || w > 384 || h > 384 {
@@ -461,7 +462,26 @@ display_set_cursor_shape :: proc(d: ^Display, ps: pdu.Pointer_Shape) {
 
 	hot_x := clamp(int(ps.hot_x), 0, w - 1)
 	hot_y := clamp(int(ps.hot_y), 0, h - 1)
-	cur := sdl.CreateColorCursor(surf, c.int(hot_x), c.int(hot_y))
+	cur: ^sdl.Cursor
+	cursor_scale := f32(desktop_scale) / 100.0
+	if cursor_scale > 1.05 && max(w, h) > 32 {
+		// Windows sends HiDPI-scaled cursor bitmaps (e.g. 64x64 at 200%).
+		// Provide a 1x logical base surface + the original HiDPI surface as an alternate image
+		// so macOS Retina / HiDPI backends display it at normal logical size using the crisp 2x pixels.
+		base_w := max(int(math.round(f32(w) / cursor_scale)), 1)
+		base_h := max(int(math.round(f32(h) / cursor_scale)), 1)
+		base_surf := sdl.ScaleSurface(surf, c.int(base_w), c.int(base_h), .LINEAR)
+		if base_surf != nil {
+			defer sdl.DestroySurface(base_surf)
+			_ = sdl.AddSurfaceAlternateImage(base_surf, surf)
+			base_hot_x := clamp(int(math.round(f32(hot_x) / cursor_scale)), 0, base_w - 1)
+			base_hot_y := clamp(int(math.round(f32(hot_y) / cursor_scale)), 0, base_h - 1)
+			cur = sdl.CreateColorCursor(base_surf, c.int(base_hot_x), c.int(base_hot_y))
+		}
+	}
+	if cur == nil {
+		cur = sdl.CreateColorCursor(surf, c.int(hot_x), c.int(hot_y))
+	}
 	if cur == nil {
 		return
 	}

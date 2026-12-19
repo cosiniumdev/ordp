@@ -112,6 +112,7 @@ sdl_video_ensure_init :: proc(sw_render: bool) -> bool {
 		fmt.eprintf("[display] SDL_Init failed: %s\n", sdl.GetError())
 		return false
 	}
+	_ = sdl.SetHint(sdl.HINT_MOUSE_DPI_SCALE_CURSORS, "1")
 	return true
 }
 

@@ -799,7 +799,7 @@ handle_fast_path_update :: proc(s: ^Session, update_code: u8, data: []u8) {
 
 	case pdu.FASTPATH_UPDATETYPE_COLOR, pdu.FASTPATH_UPDATETYPE_POINTER, pdu.FASTPATH_UPDATETYPE_LARGE_POINTER:
 		if ps, err := pdu.decode_pointer_shape(update_code, data); err == .None {
-			display.display_set_cursor_shape(&s.disp, ps)
+			display.display_set_cursor_shape(&s.disp, ps, s.desktop_scale)
 		}
 	}
 }
