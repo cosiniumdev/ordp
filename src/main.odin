@@ -238,6 +238,7 @@ Session :: struct {
 	pending_h:         int,
 	pending_scale:     u32,
 	pending_at:        time.Tick,
+	lock_resolution:   bool, // Lock remote desktop resolution and aspect-fit scale locally on window resize
 	resize_in_flight:  bool, // Wait for server CMD_RESETGRAPHICS before sending another MonitorLayout
 	resize_sent_at:    time.Tick,
 	finalized:         bool,
@@ -268,9 +269,11 @@ Session :: struct {
 }
 
 Client_Window :: struct {
-	host:       display.Window_Host,
-	tabs:       [dynamic]^Session,
-	active_tab: int,
+	host:                display.Window_Host,
+	tabs:                [dynamic]^Session,
+	active_tab:          int,
+	aspect_snap_pending: bool,
+	aspect_snap_at:      time.Tick,
 }
 
 App :: struct {
@@ -1363,6 +1366,14 @@ session_pump_and_dispatch :: proc(s: ^Session, app: ^App) -> (alive: bool, got_b
 						if da, e3 := pdu.decode_demand_active(sc.payload); e3 == .None {
 							s.share_id = da.share_id
 							s.finalized = false
+							s.resize_in_flight = false
+							if da.desktop_width >= 200 && da.desktop_height >= 200 &&
+							   (int(da.desktop_width) != s.disp.width || int(da.desktop_height) != s.disp.height) {
+								if s.verbose {
+									fmt.printf("[rdp] (%s) <- DemandActive resize: %dx%d\n", s.label, da.desktop_width, da.desktop_height)
+								}
+								display.display_reset_graphics(&s.disp, int(da.desktop_width), int(da.desktop_height))
+							}
 							_ = tls.transport_write_all(&s.tr, pdu.encode_confirm_active_pdu(s.user_id, s.io_channel_id, s.share_id, u16(s.disp.width), u16(s.disp.height), context.temp_allocator))
 							_ = tls.transport_write_all(&s.tr, pdu.encode_synchronize_pdu(s.user_id, s.io_channel_id, s.share_id, context.temp_allocator))
 							_ = tls.transport_write_all(&s.tr, pdu.encode_control_pdu(s.user_id, s.io_channel_id, s.share_id, pdu.CTRLACTION_COOPERATE, context.temp_allocator))
@@ -1440,11 +1451,11 @@ session_pump_and_dispatch :: proc(s: ^Session, app: ^App) -> (alive: bool, got_b
 	// Debounce & serialize dynamic display resize / HiDPI scale switch (MS-RDPEDISP).
 	// Never send overlapping MonitorLayout PDUs before Windows finishes CMD_RESETGRAPHICS,
 	// as overlapping mode switches can crash the remote display driver (SetErrorInfo 0x11).
-	if s.resize_in_flight && time.tick_since(s.resize_sent_at) >= 2500 * time.Millisecond {
+	if s.resize_in_flight && time.tick_since(s.resize_sent_at) >= 1200 * time.Millisecond {
 		s.resize_in_flight = false
 	}
 	if s.pending_resize && !s.resize_in_flight && s.has_disp_dvc && s.disp_caps_ready {
-		if time.tick_since(s.pending_at) >= 350 * time.Millisecond {
+		if time.tick_since(s.pending_at) >= 250 * time.Millisecond {
 			s.pending_resize = false
 			req_scale := s.pending_scale if s.pending_scale >= 100 else 100
 			if s.pending_w != s.disp.width || s.pending_h != s.disp.height || req_scale != s.desktop_scale {
@@ -1520,13 +1531,27 @@ client_window_schedule_active_resize :: proc(cw: ^Client_Window) {
 	if s == nil {
 		return
 	}
+	if s.lock_resolution {
+		s.pending_resize = false
+		return
+	}
 	rw, rh, dsf := display.window_host_rdp_metrics(&cw.host, !s.profile.no_hidpi)
-	if rw != s.disp.width || rh != s.disp.height || dsf != s.desktop_scale {
-		s.pending_resize = true
-		s.pending_w = rw
-		s.pending_h = rh
-		s.pending_scale = dsf
-		s.pending_at = time.tick_now()
+	s.pending_w = rw
+	s.pending_h = rh
+	s.pending_scale = dsf
+	s.pending_at = time.tick_now()
+	s.pending_resize = (rw != s.disp.width || rh != s.disp.height || dsf != s.desktop_scale)
+}
+
+client_window_sync_aspect_lock :: proc(cw: ^Client_Window, snap_size: bool) {
+	if cw == nil {
+		return
+	}
+	s := client_window_active_session(cw)
+	if s != nil && s.lock_resolution {
+		display.window_host_sync_aspect_lock(&cw.host, s.disp.width, s.disp.height, true, snap_size)
+	} else {
+		display.window_host_sync_aspect_lock(&cw.host, 0, 0, false, false)
 	}
 }
 
@@ -1546,6 +1571,8 @@ client_window_set_active_tab :: proc(cw: ^Client_Window, idx: int) {
 	}
 	cw.host.tab_bar_dirty = true
 	cw.host.diag_dirty = true
+	cw.aspect_snap_pending = false
+	client_window_sync_aspect_lock(cw, true)
 	client_window_update_title(cw)
 	client_window_schedule_active_resize(cw)
 }
@@ -1724,7 +1751,16 @@ app_build_diag_snapshot :: proc(cw: ^Client_Window, s: ^Session) -> display.Diag
 	density := display.window_host_pixel_density(&cw.host)
 	lw, lh := display.window_host_rdp_size(&cw.host)
 	px_w, px_h, _ := display.window_host_rdp_metrics(&cw.host, true)
-	win_res := fmt.tprintf("%dx%d -> %dx%d (%.1fx)", lw, lh, px_w, px_h, density)
+	win_res: string
+	when ODIN_OS == .Darwin {
+		if density > 1.05 {
+			win_res = fmt.tprintf("%dx%d -> %dx%d (Retina %.1fx)", lw, lh, px_w, px_h, density)
+		} else {
+			win_res = fmt.tprintf("%dx%d -> %dx%d (%.1fx)", lw, lh, px_w, px_h, density)
+		}
+	} else {
+		win_res = fmt.tprintf("%dx%d -> %dx%d (%.1fx)", lw, lh, px_w, px_h, density)
+	}
 
 	codec_base := s.disp.last_gfx_codec if len(s.disp.last_gfx_codec) > 0 else "FastPath"
 	gfx_codec := codec_base
@@ -1936,6 +1972,7 @@ app_present_window :: proc(cw: ^Client_Window) {
 			audio_muted       = s.no_audio || s.audio_muted,
 			mic_available     = s.mic_attached,
 			mic_enabled       = s.mic_attached && s.mic_enabled,
+			lock_resolution   = s.lock_resolution,
 		}
 	}
 	active := client_window_active_session(cw)
@@ -2490,6 +2527,10 @@ main :: proc() {
 					display.window_host_on_resize(&cw.host, aev.new_w, aev.new_h)
 					if active != nil {
 						active.disp.dirty = true
+						if active.lock_resolution && !cw.host.fullscreen {
+							cw.aspect_snap_pending = true
+							cw.aspect_snap_at = time.tick_now()
+						}
 					}
 					client_window_schedule_active_resize(cw)
 				}
@@ -2538,6 +2579,8 @@ main :: proc() {
 						if active != nil {
 							active.disp.dirty = true
 						}
+						cw.aspect_snap_pending = false
+						client_window_sync_aspect_lock(cw, !cw.host.fullscreen)
 						client_window_schedule_active_resize(cw)
 						app_sync_menu(&app)
 					case .Toggle_Grab:
@@ -2649,11 +2692,28 @@ main :: proc() {
 						client_window_toggle_active_clipboard(cw)
 						cw.host.diag_dirty = true
 						app_sync_menu(&app)
+					case .Toggle_Lock_Resolution:
+						if active != nil {
+							active.lock_resolution = !active.lock_resolution
+							if active.lock_resolution {
+								active.pending_resize = false
+							} else {
+								client_window_schedule_active_resize(cw)
+							}
+							cw.aspect_snap_pending = false
+							client_window_sync_aspect_lock(cw, true)
+							active.disp.dirty = true
+							cw.host.tab_bar_dirty = true
+							cw.host.menu_dirty = true
+							cw.host.diag_dirty = true
+						}
 					case .Toggle_Fullscreen:
 						_, _ = display.window_host_toggle_fullscreen(&cw.host)
 						if active != nil {
 							active.disp.dirty = true
 						}
+						cw.aspect_snap_pending = false
+						client_window_sync_aspect_lock(cw, !cw.host.fullscreen)
 						client_window_schedule_active_resize(cw)
 						app_sync_menu(&app)
 					}
@@ -2700,6 +2760,8 @@ main :: proc() {
 				if active != nil {
 					active.disp.dirty = true
 				}
+				cw.aspect_snap_pending = false
+				client_window_sync_aspect_lock(cw, !cw.host.fullscreen)
 				client_window_schedule_active_resize(cw)
 			case .Toggle_Grab:
 				_ = display.window_host_toggle_grab(&cw.host)
@@ -2711,6 +2773,13 @@ main :: proc() {
 
 		// 3. Present all dirty windows.
 		for cw in app.windows {
+			if cw.aspect_snap_pending && time.tick_since(cw.aspect_snap_at) >= 120 * time.Millisecond {
+				cw.aspect_snap_pending = false
+				client_window_sync_aspect_lock(cw, true)
+				if s := client_window_active_session(cw); s != nil {
+					s.disp.dirty = true
+				}
+			}
 			app_present_window(cw)
 		}
 		t3 := time.tick_now()

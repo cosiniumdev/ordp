@@ -189,7 +189,9 @@ is_license_pdu :: proc(data: []u8) -> bool {
 }
 
 Demand_Active_Info :: struct {
-	share_id: u32,
+	share_id:       u32,
+	desktop_width:  u16,
+	desktop_height: u16,
 }
 
 decode_demand_active :: proc(payload: []u8) -> (info: Demand_Active_Info, err: Error) {
@@ -199,6 +201,33 @@ decode_demand_active :: proc(payload: []u8) -> (info: Demand_Active_Info, err: E
 		return info, .Invalid_Share_Header
 	}
 	info.share_id = sid
+
+	// Optionally parse CAPSTYPE_BITMAP desktopWidth/desktopHeight (used by xrdp/legacy reactivation resizes).
+	src_len, e1 := wire.read_u16_le(&c)
+	caps_len, e2 := wire.read_u16_le(&c)
+	if e1 == .None && e2 == .None && wire.skip(&c, int(src_len)) == .None && caps_len >= 4 {
+		num_caps, e3 := wire.read_u16_le(&c)
+		if e3 == .None && wire.skip(&c, 2) == .None { // pad2octets
+			for _ in 0 ..< int(num_caps) {
+				if wire.remaining(&c) < 4 {
+					break
+				}
+				cap_type, _ := wire.read_u16_le(&c)
+				cap_len, _ := wire.read_u16_le(&c)
+				if cap_len < 4 || wire.remaining(&c) < int(cap_len) - 4 {
+					break
+				}
+				body, _ := wire.read_slice(&c, int(cap_len) - 4)
+				if cap_type == CAPSTYPE_BITMAP && len(body) >= 12 {
+					bc := wire.read_cursor_init(body)
+					_ = wire.skip(&bc, 8) // preferredBitsPerPixel + receive1/4/8BitPerPixel
+					info.desktop_width, _ = wire.read_u16_le(&bc)
+					info.desktop_height, _ = wire.read_u16_le(&bc)
+					break
+				}
+			}
+		}
+	}
 	return info, .None
 }
 

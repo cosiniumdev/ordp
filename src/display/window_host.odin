@@ -27,6 +27,7 @@ Tab_Info :: struct {
 	audio_muted:       bool,
 	mic_available:     bool,
 	mic_enabled:       bool,
+	lock_resolution:   bool,
 }
 
 Tab_Bar_Hit_Kind :: enum {
@@ -39,6 +40,7 @@ Tab_Bar_Hit_Kind :: enum {
 	Toggle_Audio_Mute,
 	Toggle_Mic,
 	Toggle_Clipboard,
+	Toggle_Lock_Resolution,
 	Toggle_Grab,
 	Toggle_Diag,
 	Toggle_Pin,
@@ -61,9 +63,11 @@ Window_Host :: struct {
 	fullscreen:     bool,
 	fs_bar_visible: bool,
 	fs_bar_pinned:  bool,
-	hover_in_bar:   bool,
-	grabbed:        bool,
-	diag_visible:   bool,
+	hover_in_bar:        bool,
+	grabbed:             bool,
+	lock_resolution:     bool,
+	aspect_locked_ratio: f32,
+	diag_visible:        bool,
 	diag_tex:       ^sdl.Texture,
 	diag_pix:       []u8,
 	diag_tex_w:     int,
@@ -504,13 +508,15 @@ compute_tab_bar_layout :: proc(win_w, tab_count: int) -> Tab_Bar_Layout {
 }
 
 @(private)
-build_hamburger_entries :: proc(w: ^Window_Host, tab_count: int, active_clip: bool, buf: ^[8]Menu_Entry) -> []Menu_Entry {
+build_hamburger_entries :: proc(w: ^Window_Host, tab_count: int, active_clip: bool, active_lock_res: bool, buf: ^[8]Menu_Entry) -> []Menu_Entry {
 	n := 0
 	if tab_count > 1 {
 		buf[n] = Menu_Entry{label = "Detach Tab", kind = .Detach_Tab}
 		n += 1
 	}
 	buf[n] = Menu_Entry{label = "Clipboard", kind = .Toggle_Clipboard, checkable = true, checked = active_clip}
+	n += 1
+	buf[n] = Menu_Entry{label = "Lock Resolution", kind = .Toggle_Lock_Resolution, checkable = true, checked = active_lock_res}
 	n += 1
 	buf[n] = Menu_Entry{label = "Keyboard Grab", kind = .Toggle_Grab, checkable = true, checked = w.grabbed}
 	n += 1
@@ -566,7 +572,7 @@ window_host_menu_on_motion :: proc(w: ^Window_Host, mx, my, tab_count: int) -> (
 		return false
 	}
 	buf: [8]Menu_Entry
-	entries := build_hamburger_entries(w, tab_count, false, &buf)
+	entries := build_hamburger_entries(w, tab_count, false, false, &buf)
 	rx, ry, rw, rh := hamburger_menu_rect(w, len(entries))
 	next_hover := -1
 	if mx >= rx && mx < rx + rw && my >= ry && my < ry + rh {
@@ -593,7 +599,7 @@ window_host_hit_test_tab_bar :: proc(w: ^Window_Host, mx, my, tab_count: int, d:
 	// If hamburger menu is open, handle clicks on menu items or dismiss it.
 	if w.menu_open {
 		buf: [8]Menu_Entry
-		entries := build_hamburger_entries(w, tab_count, false, &buf)
+		entries := build_hamburger_entries(w, tab_count, false, false, &buf)
 		rx, ry, rw, rh := hamburger_menu_rect(w, len(entries))
 		if mx >= rx && mx < rx + rw && my >= ry && my < ry + rh {
 			rel_y := my - (ry + HAMBURGER_MENU_PAD)
@@ -851,8 +857,9 @@ window_host_update_hamburger_menu :: proc(w: ^Window_Host, tabs: []Tab_Info, act
 		return 0, 0, 0, 0, false
 	}
 	active_clip := active_idx >= 0 && active_idx < len(tabs) && tabs[active_idx].clipboard_enabled
+	active_lock_res := active_idx >= 0 && active_idx < len(tabs) && tabs[active_idx].lock_resolution
 	buf: [8]Menu_Entry
-	entries := build_hamburger_entries(w, len(tabs), active_clip, &buf)
+	entries := build_hamburger_entries(w, len(tabs), active_clip, active_lock_res, &buf)
 	rx, ry, rw, rh = hamburger_menu_rect(w, len(entries))
 
 	s := clamp(ui_scale, 1.0, 4.0)
@@ -991,6 +998,44 @@ window_host_update_banner :: proc(w: ^Window_Host, info: ^Reconnect_Banner_Info,
 	_ = sdl.UpdateTexture(w.banner_tex, nil, raw_data(w.banner_pix), c.int(px_w * 4))
 }
 
+@(private)
+window_host_compute_fit_rect :: proc(vp_x, vp_y, vp_w, vp_h: f32, rdp_w, rdp_h: int, lock_aspect: bool) -> (x, y, w, h: f32) {
+	if !lock_aspect || rdp_w <= 0 || rdp_h <= 0 || vp_w <= 0 || vp_h <= 0 {
+		return vp_x, vp_y, vp_w, vp_h
+	}
+	scale := min(vp_w / f32(rdp_w), vp_h / f32(rdp_h))
+	fit_w := f32(rdp_w) * scale
+	fit_h := f32(rdp_h) * scale
+	fit_x := vp_x + (vp_w - fit_w) * 0.5
+	fit_y := vp_y + (vp_h - fit_h) * 0.5
+	return fit_x, fit_y, fit_w, fit_h
+}
+
+// Lock or unlock the OS window's aspect ratio to match the remote desktop's proportions (accounting for the tab bar).
+window_host_sync_aspect_lock :: proc(w: ^Window_Host, rdp_w, rdp_h: int, lock: bool, snap_size: bool) {
+	if w == nil || w.window == nil {
+		return
+	}
+	if !lock || w.fullscreen || rdp_w <= 0 || rdp_h <= 0 {
+		if w.aspect_locked_ratio > 0 {
+			_ = sdl.SetWindowAspectRatio(w.window, 0.0, 0.0)
+			w.aspect_locked_ratio = 0
+		}
+		return
+	}
+	target_h := max(int(math.round(f32(w.win_w) * f32(rdp_h) / f32(rdp_w))) + w.tab_bar_h, w.tab_bar_h + 64)
+	if snap_size && abs(w.win_h - target_h) > 1 {
+		_ = sdl.SetWindowSize(w.window, c.int(w.win_w), c.int(target_h))
+		w.win_h = target_h
+		w.tab_bar_dirty = true
+	}
+	win_aspect := f32(w.win_w) / f32(max(target_h, 1))
+	if abs(win_aspect - w.aspect_locked_ratio) > 0.002 {
+		_ = sdl.SetWindowAspectRatio(w.window, win_aspect, win_aspect)
+		w.aspect_locked_ratio = win_aspect
+	}
+}
+
 // Present the active tab's display surfaces plus the optional diagnostics HUD and tab bar / fullscreen hover bar.
 window_host_present :: proc(
 	w: ^Window_Host,
@@ -1000,6 +1045,12 @@ window_host_present :: proc(
 	diag: ^Diag_Snapshot = nil,
 	banner: ^Reconnect_Banner_Info = nil,
 ) {
+	want_lock := active_idx >= 0 && active_idx < len(tabs) && tabs[active_idx].lock_resolution
+	lock_toggled := want_lock != w.lock_resolution
+	w.lock_resolution = want_lock
+	if lock_toggled && active_disp != nil {
+		active_disp.dirty = true
+	}
 	want_banner := banner != nil && banner.visible
 	banner_toggled := want_banner != w.banner_visible
 	w.banner_visible = want_banner
@@ -1010,7 +1061,7 @@ window_host_present :: proc(
 		}
 	}
 	disp_ready := active_disp != nil && active_disp.dirty && !active_disp.in_egfx_frame
-	need_draw := w.tab_bar_dirty || disp_ready || (w.diag_visible && w.diag_dirty) || (w.menu_open && w.menu_dirty) || (w.banner_visible && w.banner_dirty) || banner_toggled
+	need_draw := w.tab_bar_dirty || disp_ready || (w.diag_visible && w.diag_dirty) || (w.menu_open && w.menu_dirty) || (w.banner_visible && w.banner_dirty) || banner_toggled || lock_toggled
 	if !need_draw {
 		return
 	}
@@ -1028,8 +1079,9 @@ window_host_present :: proc(
 		vp_y := math.round(f32(w.tab_bar_h) * scale_px_y)
 		vp_w := f32(max(out_w, 1))
 		vp_h := f32(max(f32(out_h) - vp_y, 1.0))
-		scale_x := vp_w / f32(max(active_disp.width, 1))
-		scale_y := vp_h / f32(max(active_disp.height, 1))
+		fit_x, fit_y, fit_w, fit_h := window_host_compute_fit_rect(0, vp_y, vp_w, vp_h, active_disp.width, active_disp.height, w.lock_resolution)
+		scale_x := fit_w / f32(max(active_disp.width, 1))
+		scale_y := fit_h / f32(max(active_disp.height, 1))
 
 		has_egfx_mapped := false
 		for id, _ in active_disp.surfaces {
@@ -1048,8 +1100,8 @@ window_host_present :: proc(
 				dst_w := f32(s.target_width if s.target_width > 0 else s.width) * scale_x
 				dst_h := f32(s.target_height if s.target_height > 0 else s.height) * scale_y
 				dst := sdl.FRect {
-					x = f32(s.origin_x) * scale_x,
-					y = vp_y + f32(s.origin_y) * scale_y,
+					x = fit_x + f32(s.origin_x) * scale_x,
+					y = fit_y + f32(s.origin_y) * scale_y,
 					w = dst_w,
 					h = dst_h,
 				}
@@ -1067,14 +1119,14 @@ window_host_present :: proc(
 		} else if active_disp.stale_texture != nil {
 			// Soft-stretch the previous frame across the resized viewport until the first new frame arrives.
 			src := sdl.FRect{x = 0, y = 0, w = f32(active_disp.stale_w), h = f32(active_disp.stale_h)}
-			dst := sdl.FRect{x = 0, y = vp_y, w = vp_w, h = vp_h}
+			dst := sdl.FRect{x = fit_x, y = fit_y, w = fit_w, h = fit_h}
 			_ = sdl.RenderTexture(w.renderer, active_disp.stale_texture, &src, &dst)
 		} else {
 			if s, ok := &active_disp.surfaces[PRIMARY_FALLBACK_SURFACE_ID]; ok && s.texture != nil {
 				if !active_disp.in_egfx_frame {
 					surface_flush_texture(s)
 				}
-				dst := sdl.FRect{x = 0, y = vp_y, w = vp_w, h = vp_h}
+				dst := sdl.FRect{x = fit_x, y = fit_y, w = fit_w, h = fit_h}
 				_ = sdl.RenderTexture(w.renderer, s.texture, nil, &dst)
 			}
 		}
@@ -1152,7 +1204,8 @@ window_host_map_mouse :: proc(w: ^Window_Host, d: ^Display, mx, my: f32) -> (rx,
 	}
 	vp_w := f32(max(w.win_w, 1))
 	vp_h := f32(max(w.win_h - w.tab_bar_h, 1))
-	nx := (mx / vp_w) * f32(max(d.width, 1))
-	ny := ((my - f32(w.tab_bar_h)) / vp_h) * f32(max(d.height, 1))
+	fit_x, fit_y, fit_w, fit_h := window_host_compute_fit_rect(0, f32(w.tab_bar_h), vp_w, vp_h, d.width, d.height, w.lock_resolution)
+	nx := ((mx - fit_x) / max(fit_w, 1.0)) * f32(max(d.width, 1))
+	ny := ((my - fit_y) / max(fit_h, 1.0)) * f32(max(d.height, 1))
 	return u16(clamp(int(nx), 0, max(d.width - 1, 0))), u16(clamp(int(ny), 0, max(d.height - 1, 0))), true
 }
