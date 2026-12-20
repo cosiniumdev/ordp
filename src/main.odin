@@ -2513,8 +2513,15 @@ main :: proc() {
 			active := client_window_active_session(cw)
 			active_disp := &active.disp if active != nil else nil
 			host_ptr := &cw.host if cw != nil else nil
-			if cw != nil && cw.host.menu_open && raw_ev.type == .MOUSE_MOTION {
-				_ = display.window_host_menu_on_motion(&cw.host, int(raw_ev.motion.x), int(raw_ev.motion.y), len(cw.tabs))
+			if cw != nil {
+				if raw_ev.type == .MOUSE_MOTION {
+					display.window_host_tab_bar_on_motion(&cw.host, int(raw_ev.motion.x), int(raw_ev.motion.y), len(cw.tabs))
+					if cw.host.menu_open {
+						_ = display.window_host_menu_on_motion(&cw.host, int(raw_ev.motion.x), int(raw_ev.motion.y), len(cw.tabs))
+					}
+				} else if raw_ev.type == .WINDOW_MOUSE_LEAVE {
+					display.window_host_clear_bar_hover(&cw.host)
+				}
 			}
 
 			aev := display.translate_window_event(&raw_ev, host_ptr, active_disp)
@@ -2564,6 +2571,7 @@ main :: proc() {
 			case .Window_Focus_Lost:
 				if cw != nil {
 					display.window_host_close_menu(&cw.host, active_disp)
+					display.window_host_clear_bar_hover(&cw.host)
 				}
 				if active != nil {
 					session_release_keys(active)

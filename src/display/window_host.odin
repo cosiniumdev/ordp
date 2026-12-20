@@ -53,6 +53,16 @@ Tab_Bar_Hit :: struct {
 	tab_index: int,
 }
 
+Tab_Bar_Hover_Kind :: enum {
+	None,
+	Tab,
+	Close_Tab,
+	New_Tab,
+	Audio,
+	Mic,
+	Menu,
+}
+
 Window_Host :: struct {
 	window:         ^sdl.Window,
 	renderer:       ^sdl.Renderer,
@@ -77,9 +87,11 @@ Window_Host :: struct {
 	tab_bar_tex:    ^sdl.Texture,
 	tab_bar_pix:    []u8,
 	tab_bar_tex_w:  int, // Physical texture width
-	tab_bar_tex_h:  int, // Physical texture height
-	tab_bar_dirty:  bool,
-	menu_open:      bool,
+	tab_bar_tex_h:   int, // Physical texture height
+	tab_bar_dirty:   bool,
+	bar_hover_kind:  Tab_Bar_Hover_Kind,
+	bar_hover_tab:   int,
+	menu_open:       bool,
 	menu_hover:     int,
 	menu_tex:       ^sdl.Texture,
 	menu_pix:       []u8,
@@ -568,6 +580,57 @@ window_host_close_menu :: proc(w: ^Window_Host, d: ^Display) {
 	}
 }
 
+window_host_clear_bar_hover :: proc(w: ^Window_Host) {
+	if w == nil {
+		return
+	}
+	if w.bar_hover_kind != .None || w.bar_hover_tab != -1 {
+		w.bar_hover_kind = .None
+		w.bar_hover_tab = -1
+		w.tab_bar_dirty = true
+	}
+}
+
+window_host_tab_bar_on_motion :: proc(w: ^Window_Host, mx, my, tab_count: int) {
+	if w == nil {
+		return
+	}
+	next_kind := Tab_Bar_Hover_Kind.None
+	next_tab := -1
+	bar_h := window_host_bar_visible_h(w)
+	if bar_h > 0 && my >= 0 && my < bar_h {
+		l := compute_tab_bar_layout(w.win_w, tab_count)
+		if mx >= l.audio_x && mx < l.audio_x + l.audio_w && my >= 5 && my < bar_h - 5 {
+			next_kind = .Audio
+		} else if mx >= l.mic_x && mx < l.mic_x + l.mic_w && my >= 5 && my < bar_h - 5 {
+			next_kind = .Mic
+		} else if mx >= l.menu_x && mx < l.menu_x + l.menu_w && my >= 5 && my < bar_h - 5 {
+			next_kind = .Menu
+		} else if mx >= l.plus_x && mx < l.plus_x + l.plus_w && my >= 5 && my < bar_h - 5 {
+			next_kind = .New_Tab
+		} else {
+			x := 4
+			for i in 0 ..< tab_count {
+				if mx >= x && mx < x + l.tab_w && my >= 4 {
+					if mx >= x + l.tab_w - 22 {
+						next_kind = .Close_Tab
+					} else {
+						next_kind = .Tab
+					}
+					next_tab = i
+					break
+				}
+				x += l.tab_w + 2
+			}
+		}
+	}
+	if next_kind != w.bar_hover_kind || next_tab != w.bar_hover_tab {
+		w.bar_hover_kind = next_kind
+		w.bar_hover_tab = next_tab
+		w.tab_bar_dirty = true
+	}
+}
+
 window_host_menu_on_motion :: proc(w: ^Window_Host, mx, my, tab_count: int) -> (in_menu: bool) {
 	if w == nil || !w.menu_open {
 		return false
@@ -716,42 +779,69 @@ window_host_update_tab_bar :: proc(w: ^Window_Host, tabs: []Tab_Info, active_idx
 	x := 4
 	for t, i in tabs {
 		is_active := i == active_idx
+		tab_hovered := (w.bar_hover_kind == .Tab || w.bar_hover_kind == .Close_Tab) && w.bar_hover_tab == i
+		close_hovered := w.bar_hover_kind == .Close_Tab && w.bar_hover_tab == i
 		if is_active {
-			canvas_fill_rect(&cv, x, 4, l.tab_w, bar_h - 4, 28, 64, 118)
+			if tab_hovered && !close_hovered {
+				canvas_fill_rect(&cv, x, 4, l.tab_w, bar_h - 4, 34, 76, 138)
+			} else {
+				canvas_fill_rect(&cv, x, 4, l.tab_w, bar_h - 4, 28, 64, 118)
+			}
 		} else {
-			canvas_fill_rect(&cv, x, 5, l.tab_w, bar_h - 6, 42, 44, 52)
+			if tab_hovered {
+				canvas_fill_rect(&cv, x, 5, l.tab_w, bar_h - 6, 56, 60, 72)
+			} else {
+				canvas_fill_rect(&cv, x, 5, l.tab_w, bar_h - 6, 42, 44, 52)
+			}
 		}
 
 		if w.font != nil {
-			tr: u8 = 244 if is_active else 176
-			tg: u8 = 247 if is_active else 182
-			tb: u8 = 252 if is_active else 194
-			xr: u8 = 196 if is_active else 150
-			xg: u8 = 212 if is_active else 156
-			xb: u8 = 236 if is_active else 170
-			_ = draw_text_aa(&cv, w.font, x + 10, 9, 13, t.label, tr, tg, tb, x + l.tab_w - 22)
-			_ = draw_text_aa(&cv, w.font, x + l.tab_w - 16, 8, 13, "x", xr, xg, xb, x + l.tab_w - 2)
+			tr: u8 = 244 if is_active else (216 if tab_hovered else 176)
+			tg: u8 = 247 if is_active else (222 if tab_hovered else 182)
+			tb: u8 = 252 if is_active else (234 if tab_hovered else 194)
+			_ = draw_text_aa(&cv, w.font, x + 10, 9, 13, t.label, tr, tg, tb, x + l.tab_w - 24)
 		}
+
+		// Close 'X' button (larger geometric vector cross + brighter rounded pill on hover)
+		close_bx := x + l.tab_w - 21
+		close_by := 7
+		close_bw := 18
+		close_bh := bar_h - 14
+		if close_hovered {
+			if is_active {
+				canvas_fill_rounded_rect(&cv, close_bx, close_by, close_bw, close_bh, 4.0, 58, 108, 182)
+			} else {
+				canvas_fill_rounded_rect(&cv, close_bx, close_by, close_bw, close_bh, 4.0, 82, 88, 106)
+			}
+		}
+		xcx := f32(close_bx) + f32(close_bw) * 0.5
+		xcy := f32(close_by) + f32(close_bh) * 0.5
+		xr: u8 = 252 if close_hovered else (204 if is_active else 160)
+		xg: u8 = 252 if close_hovered else (218 if is_active else 168)
+		xb: u8 = 255 if close_hovered else (240 if is_active else 184)
+		canvas_draw_line_aa(&cv, xcx - 4.2, xcy - 4.2, xcx + 4.2, xcy + 4.2, 1.7, xr, xg, xb)
+		canvas_draw_line_aa(&cv, xcx + 4.2, xcy - 4.2, xcx - 4.2, xcy + 4.2, 1.7, xr, xg, xb)
+
 		x += l.tab_w + 2
 	}
 
-	draw_bar_btn :: proc(cv: ^Canvas, font: ^Dialog_Font, bx, bw, bh: int, label: string, active: bool) {
-		if active {
-			canvas_fill_rect(cv, bx, 5, bw, bh - 10, 45, 118, 224)
+	// New Tab '+' button (rounded box + larger crisp geometric plus, brighter on hover)
+	{
+		bx, by, bw, bh := l.plus_x, 5, l.plus_w, bar_h - 10
+		plus_hovered := w.bar_hover_kind == .New_Tab
+		if plus_hovered {
+			canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 64, 69, 86)
 		} else {
-			canvas_fill_rect(cv, bx, 5, bw, bh - 10, 40, 43, 54)
+			canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 40, 43, 54)
 		}
-		if font != nil {
-			tw := measure_text_px(font, 12, label)
-			tx := bx + max((bw - tw) / 2, 2)
-			tr: u8 = 250 if active else 208
-			tg: u8 = 252 if active else 214
-			tb: u8 = 255 if active else 226
-			_ = draw_text_aa(cv, font, tx, 9, 12, label, tr, tg, tb, bx + bw - 2)
-		}
+		pcx := f32(bx) + f32(bw) * 0.5
+		pcy := f32(by) + f32(bh) * 0.5
+		pr: u8 = 250 if plus_hovered else 214
+		pg: u8 = 252 if plus_hovered else 220
+		pb: u8 = 255 if plus_hovered else 234
+		canvas_draw_line_aa(&cv, pcx - 5.5, pcy, pcx + 5.5, pcy, 1.9, pr, pg, pb)
+		canvas_draw_line_aa(&cv, pcx, pcy - 5.5, pcx, pcy + 5.5, 1.9, pr, pg, pb)
 	}
-
-	draw_bar_btn(&cv, w.font, l.plus_x, l.plus_w, bar_h, "+", false)
 
 	active_muted := active_idx >= 0 && active_idx < len(tabs) && tabs[active_idx].audio_muted
 	active_mic_avail := active_idx >= 0 && active_idx < len(tabs) && tabs[active_idx].mic_available
@@ -760,17 +850,27 @@ window_host_update_tab_bar :: proc(w: ^Window_Host, tabs: []Tab_Info, active_idx
 	// Right-aligned live Audio/Mute icon button
 	{
 		bx, by, bw, bh := l.audio_x, 5, l.audio_w, bar_h - 10
+		audio_hovered := w.bar_hover_kind == .Audio
 		if active_muted {
-			canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 96, 40, 48)
+			if audio_hovered {
+				canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 128, 56, 66)
+			} else {
+				canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 96, 40, 48)
+			}
 		} else {
-			canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 40, 43, 54)
-			canvas_stroke_rounded_rect(&cv, bx, by, bw, bh, 5.0, 1.0, 74, 80, 98)
+			if audio_hovered {
+				canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 64, 69, 86)
+				canvas_stroke_rounded_rect(&cv, bx, by, bw, bh, 5.0, 1.0, 98, 106, 128)
+			} else {
+				canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 40, 43, 54)
+				canvas_stroke_rounded_rect(&cv, bx, by, bw, bh, 5.0, 1.0, 74, 80, 98)
+			}
 		}
 		cx := f32(bx) + f32(bw) * 0.5
 		cy := f32(by) + f32(bh) * 0.5
-		ir: u8 = 210 if active_muted else 214
-		ig: u8 = 166 if active_muted else 222
-		ib: u8 = 172 if active_muted else 236
+		ir: u8 = 240 if audio_hovered else (210 if active_muted else 214)
+		ig: u8 = 244 if audio_hovered else (166 if active_muted else 222)
+		ib: u8 = 252 if audio_hovered else (172 if active_muted else 236)
 		// Speaker body + flared cone
 		canvas_fill_rect(&cv, bx + 6, by + 9, 4, 5, ir, ig, ib)
 		canvas_draw_line_aa(&cv, cx - 4.0, cy - 2.0, cx + 0.5, cy - 5.0, 1.8, ir, ig, ib)
@@ -793,20 +893,30 @@ window_host_update_tab_bar :: proc(w: ^Window_Host, tabs: []Tab_Info, active_idx
 	// Right-aligned live Microphone on/off icon button
 	{
 		bx, by, bw, bh := l.mic_x, 5, l.mic_w, bar_h - 10
+		mic_hovered := w.bar_hover_kind == .Mic && active_mic_avail
 		if active_mic {
-			canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 34, 108, 66)
+			if mic_hovered {
+				canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 46, 136, 84)
+			} else {
+				canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 34, 108, 66)
+			}
 		} else if active_mic_avail {
-			canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 40, 43, 54)
-			canvas_stroke_rounded_rect(&cv, bx, by, bw, bh, 5.0, 1.0, 74, 80, 98)
+			if mic_hovered {
+				canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 64, 69, 86)
+				canvas_stroke_rounded_rect(&cv, bx, by, bw, bh, 5.0, 1.0, 98, 106, 128)
+			} else {
+				canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 40, 43, 54)
+				canvas_stroke_rounded_rect(&cv, bx, by, bw, bh, 5.0, 1.0, 74, 80, 98)
+			}
 		} else {
 			canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 30, 32, 40)
 			canvas_stroke_rounded_rect(&cv, bx, by, bw, bh, 5.0, 1.0, 50, 54, 66)
 		}
 		cx := f32(bx) + f32(bw) * 0.5
 		cy := f32(by) + f32(bh) * 0.5
-		mr: u8 = 236 if active_mic else (166 if active_mic_avail else 86)
-		mg: u8 = 248 if active_mic else (174 if active_mic_avail else 92)
-		mb: u8 = 240 if active_mic else (192 if active_mic_avail else 106)
+		mr: u8 = 248 if (active_mic || mic_hovered) else (166 if active_mic_avail else 86)
+		mg: u8 = 252 if (active_mic || mic_hovered) else (174 if active_mic_avail else 92)
+		mb: u8 = 250 if (active_mic || mic_hovered) else (192 if active_mic_avail else 106)
 		// Mic capsule (rounded pill)
 		canvas_fill_rounded_rect(&cv, bx + 11, by + 4, 6, 9, 3.0, mr, mg, mb)
 		// Cradle sides & bottom arc + stand stem + base
@@ -831,8 +941,16 @@ window_host_update_tab_bar :: proc(w: ^Window_Host, tabs: []Tab_Info, active_idx
 		by := 5
 		bw := l.menu_w
 		bh := bar_h - 10
+		menu_hovered := w.bar_hover_kind == .Menu
 		if w.menu_open {
-			canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 34, 78, 146)
+			if menu_hovered {
+				canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 46, 98, 176)
+			} else {
+				canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 34, 78, 146)
+			}
+		} else if menu_hovered {
+			canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 64, 69, 86)
+			canvas_stroke_rounded_rect(&cv, bx, by, bw, bh, 5.0, 1.0, 98, 106, 128)
 		} else {
 			canvas_fill_rounded_rect(&cv, bx, by, bw, bh, 5.0, 40, 43, 54)
 			canvas_stroke_rounded_rect(&cv, bx, by, bw, bh, 5.0, 1.0, 74, 80, 98)
@@ -841,9 +959,9 @@ window_host_update_tab_bar :: proc(w: ^Window_Host, tabs: []Tab_Info, active_idx
 		lx0 := f32(bx) + 7.0
 		lx1 := f32(bx + bw) - 7.0
 		cy := f32(by) + f32(bh) * 0.5
-		lr: u8 = 244 if w.menu_open else 212
-		lg: u8 = 248 if w.menu_open else 218
-		lb: u8 = 255 if w.menu_open else 230
+		lr: u8 = 250 if (w.menu_open || menu_hovered) else 212
+		lg: u8 = 252 if (w.menu_open || menu_hovered) else 218
+		lb: u8 = 255 if (w.menu_open || menu_hovered) else 230
 		canvas_draw_line_aa(&cv, lx0, cy - 4.0, lx1, cy - 4.0, 1.6, lr, lg, lb)
 		canvas_draw_line_aa(&cv, lx0, cy,       lx1, cy,       1.6, lr, lg, lb)
 		canvas_draw_line_aa(&cv, lx0, cy + 4.0, lx1, cy + 4.0, 1.6, lr, lg, lb)
