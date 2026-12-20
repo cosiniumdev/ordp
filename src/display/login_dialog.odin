@@ -317,6 +317,11 @@ measure_text_px :: proc(f: ^Dialog_Font, px_height: f32, text: string) -> int {
 	pen: f32 = 0
 	prev: rune = 0
 	for r in text {
+		if r == '→' && stbtt.FindGlyphIndex(&f.info, r) == 0 {
+			pen += px_height * 0.85
+			prev = 0
+			continue
+		}
 		if prev != 0 {
 			pen += f32(stbtt.GetCodepointKernAdvance(&f.info, prev, r)) * scale
 		}
@@ -358,6 +363,20 @@ draw_text_aa :: proc(
 	glyph_scratch := make([dynamic]u8, 0, 4096, context.temp_allocator)
 
 	for ch in text {
+		if ch == '→' && stbtt.FindGlyphIndex(&f.info, ch) == 0 {
+			// Crisp vector right-arrow fallback when the system TTF lacks U+2192.
+			aw := px_height * 0.85
+			lx := pen / dpi
+			cy := f32(y) + px_height * 0.56
+			if clip_x1 < 0 || int(lx + aw) <= clip_x1 {
+				canvas_draw_line_aa(cv, lx + 1.0, cy, lx + aw - 1.5, cy, 1.3, r, g, b)
+				canvas_draw_line_aa(cv, lx + aw - 4.5, cy - 3.0, lx + aw - 1.5, cy, 1.3, r, g, b)
+				canvas_draw_line_aa(cv, lx + aw - 4.5, cy + 3.0, lx + aw - 1.5, cy, 1.3, r, g, b)
+			}
+			pen += aw * dpi
+			prev = 0
+			continue
+		}
 		if prev != 0 {
 			pen += f32(stbtt.GetCodepointKernAdvance(&f.info, prev, ch)) * scale
 		}
@@ -1385,16 +1404,21 @@ prompt_connection :: proc(
 						}
 						is_sel := idx == selected_profile
 						if is_sel {
-							canvas_fill_rect(&cv, 10, row_y, sidebar_w - 20, row_h, 42, 62, 96)
-							canvas_stroke_rect(&cv, 10, row_y, sidebar_w - 20, row_h, 74, 158, 255)
+							canvas_fill_rounded_rect(&cv, 10, row_y, sidebar_w - 20, row_h, 5.0, 34, 76, 138)
 						} else {
-							canvas_fill_rect(&cv, 10, row_y, sidebar_w - 20, row_h, 31, 33, 42)
+							canvas_fill_rounded_rect(&cv, 10, row_y, sidebar_w - 20, row_h, 5.0, 31, 33, 42)
 						}
 						lbl := config.profile_display_label(p, context.temp_allocator)
 						_ = draw_text_aa(&cv, font, 18, row_y + 4, 14, lbl, 236, 239, 246, sidebar_w - 32)
 						sub := fmt.tprintf("%s@%s", p.username if len(p.username) > 0 else "?", p.host)
 						_ = draw_text_aa(&cv, font, 18, row_y + 19, 11, sub, 138, 145, 162, sidebar_w - 32)
-						_ = draw_text_aa(&cv, font, sidebar_w - 24, row_y + 9, 13, "x", 150, 156, 170, sidebar_w - 10)
+						pxcx := f32(sidebar_w - 21)
+						pxcy := f32(row_y) + f32(row_h) * 0.5
+						pxr: u8 = 204 if is_sel else 156
+						pxg: u8 = 218 if is_sel else 164
+						pxb: u8 = 240 if is_sel else 178
+						canvas_draw_line_aa(&cv, pxcx - 4.0, pxcy - 4.0, pxcx + 4.0, pxcy + 4.0, 1.6, pxr, pxg, pxb)
+						canvas_draw_line_aa(&cv, pxcx + 4.0, pxcy - 4.0, pxcx - 4.0, pxcy + 4.0, 1.6, pxr, pxg, pxb)
 						row_y += row_h + 4
 					}
 				}
@@ -1491,11 +1515,11 @@ prompt_connection :: proc(
 			// Render / acceleration dropdown button ("HW Auto" / "SW Render")
 			{
 				rx, ry, rw, rh := int(render_dd_rect.x), int(render_dd_rect.y), int(render_dd_rect.w), int(render_dd_rect.h)
-				canvas_fill_rect(&cv, rx, ry, rw, rh, 19, 20, 25)
+				canvas_fill_rounded_rect(&cv, rx, ry, rw, rh, 5.0, 19, 20, 25)
 				if render_dd_open {
-					canvas_stroke_rect(&cv, rx, ry, rw, rh, 74, 158, 255)
+					canvas_stroke_rounded_rect(&cv, rx, ry, rw, rh, 5.0, 1.0, 74, 158, 255)
 				} else {
-					canvas_stroke_rect(&cv, rx, ry, rw, rh, 68, 74, 90)
+					canvas_stroke_rounded_rect(&cv, rx, ry, rw, rh, 5.0, 1.0, 68, 74, 90)
 				}
 				mode_label := "SW Render" if sw_render else "HW Auto"
 				_ = draw_text_aa(&cv, font, rx + 9, ry + 6, 13, mode_label, 224, 228, 238, rx + rw - 22)
@@ -1513,7 +1537,7 @@ prompt_connection :: proc(
 
 			draw_button :: proc(cv: ^Canvas, font: ^Dialog_Font, rect: sdl.Rect, label: string, br, bg, bb, tr, tg, tb: u8) {
 				rx, ry, rw, rh := int(rect.x), int(rect.y), int(rect.w), int(rect.h)
-				canvas_fill_rect(cv, rx, ry, rw, rh, br, bg, bb)
+				canvas_fill_rounded_rect(cv, rx, ry, rw, rh, 5.0, br, bg, bb)
 				tw := measure_text_px(font, 14, label)
 				tx := rx + max((rw - tw) / 2, 4)
 				_ = draw_text_aa(cv, font, tx, ry + 9, 14, label, tr, tg, tb, rx + rw - 4)
@@ -1534,7 +1558,7 @@ prompt_connection :: proc(
 					br, bg, bb = 46, 49, 62
 					tr, tg, tb = 206, 212, 226
 				}
-				canvas_fill_rect(&cv, rx, ry, rw, rh, br, bg, bb)
+				canvas_fill_rounded_rect(&cv, rx, ry, rw, rh, 5.0, br, bg, bb)
 				share_label: string
 				if len(drives) > 0 {
 					share_label = fmt.tprintf("Folders (%d)", len(drives))
@@ -1590,11 +1614,11 @@ prompt_connection :: proc(
 				can_add := len(drives) < config.MAX_SHARED_DRIVES
 				arx, ary, arw, arh := int(add_folder_rect.x), int(add_folder_rect.y), int(add_folder_rect.w), int(add_folder_rect.h)
 				if can_add {
-					canvas_fill_rounded_rect(&cv, arx, ary, arw, arh, 4.0, 45, 127, 249)
+					canvas_fill_rounded_rect(&cv, arx, ary, arw, arh, 5.0, 45, 127, 249)
 					tw := measure_text_px(font, 12, "+ Add")
 					_ = draw_text_aa(&cv, font, arx + max((arw - tw) / 2, 4), ary + 6, 12, "+ Add", 250, 252, 255, arx + arw - 4)
 				} else {
-					canvas_fill_rounded_rect(&cv, arx, ary, arw, arh, 4.0, 44, 48, 58)
+					canvas_fill_rounded_rect(&cv, arx, ary, arw, arh, 5.0, 44, 48, 58)
 					tw := measure_text_px(font, 12, "+ Add")
 					_ = draw_text_aa(&cv, font, arx + max((arw - tw) / 2, 4), ary + 6, 12, "+ Add", 124, 130, 144, arx + arw - 4)
 				}
@@ -1614,7 +1638,10 @@ prompt_connection :: proc(
 						_ = draw_text_aa(&cv, font, rx + 10, row_y + 5, 13, d.name, 232, 236, 246, rx + rw - 28)
 						short_p := shorten_home_path(d.path, home_dir, context.temp_allocator)
 						_ = draw_text_aa(&cv, font, rx + 10, row_y + 21, 11, short_p, 142, 150, 168, rx + rw - 28)
-						_ = draw_text_aa(&cv, font, rx + rw - 18, row_y + 12, 13, "x", 168, 124, 130, rx + rw - 4)
+						xcx := f32(rx + rw - 14)
+						xcy := f32(row_y) + f32(row_h) * 0.5
+						canvas_draw_line_aa(&cv, xcx - 4.8, xcy - 4.8, xcx + 4.8, xcy + 4.8, 1.8, 196, 136, 144)
+						canvas_draw_line_aa(&cv, xcx + 4.8, xcy - 4.8, xcx - 4.8, xcy + 4.8, 1.8, 196, 136, 144)
 						row_y += row_h + 4
 					}
 				}
@@ -1972,7 +1999,7 @@ prompt_certificate_trust :: proc(
 
 			draw_btn :: proc(cv: ^Canvas, font: ^Dialog_Font, rect: sdl.Rect, label: string, br, bg, bb, tr, tg, tb: u8) {
 				rx, ry, rw, rh := int(rect.x), int(rect.y), int(rect.w), int(rect.h)
-				canvas_fill_rect(cv, rx, ry, rw, rh, br, bg, bb)
+				canvas_fill_rounded_rect(cv, rx, ry, rw, rh, 5.0, br, bg, bb)
 				tw := measure_text_px(font, 14, label)
 				tx := rx + max((rw - tw) / 2, 4)
 				_ = draw_text_aa(cv, font, tx, ry + 9, 14, label, tr, tg, tb, rx + rw - 4)

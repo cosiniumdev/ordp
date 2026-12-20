@@ -1760,12 +1760,12 @@ app_build_diag_snapshot :: proc(cw: ^Client_Window, s: ^Session) -> display.Diag
 	win_res: string
 	when ODIN_OS == .Darwin {
 		if density > 1.05 {
-			win_res = fmt.tprintf("%dx%d -> %dx%d (Retina %.1fx)", lw, lh, px_w, px_h, density)
+			win_res = fmt.tprintf("%dx%d → %dx%d (Retina %.1fx)", lw, lh, px_w, px_h, density)
 		} else {
-			win_res = fmt.tprintf("%dx%d -> %dx%d (%.1fx)", lw, lh, px_w, px_h, density)
+			win_res = fmt.tprintf("%dx%d → %dx%d (%.1fx)", lw, lh, px_w, px_h, density)
 		}
 	} else {
-		win_res = fmt.tprintf("%dx%d -> %dx%d (%.1fx)", lw, lh, px_w, px_h, density)
+		win_res = fmt.tprintf("%dx%d → %dx%d (%.1fx)", lw, lh, px_w, px_h, density)
 	}
 
 	codec_base := s.disp.last_gfx_codec if len(s.disp.last_gfx_codec) > 0 else "FastPath"

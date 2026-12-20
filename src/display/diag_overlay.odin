@@ -94,8 +94,15 @@ window_host_update_diag_hud :: proc(w: ^Window_Host, snap: ^Diag_Snapshot, ui_sc
 	}
 
 	if w.font != nil {
-		_ = draw_text_aa(&cv, w.font, 10, 7, 13, "Diagnostics & Telemetry", 240, 244, 252, DIAG_HUD_W - 76)
-		_ = draw_text_aa(&cv, w.font, DIAG_HUD_W - 70, 8, 11, "Ctrl+Alt+I", 136, 146, 168, DIAG_HUD_W - 6)
+		when ODIN_OS == .Darwin {
+			shortcut_lbl :: "Ctrl+Option+I"
+		} else {
+			shortcut_lbl :: "Ctrl+Alt+I"
+		}
+		sc_w := measure_text_px(w.font, 11, shortcut_lbl)
+		sc_x := DIAG_HUD_W - sc_w - 10
+		_ = draw_text_aa(&cv, w.font, 10, 7, 13, "Diagnostics & Telemetry", 240, 244, 252, sc_x - 8)
+		_ = draw_text_aa(&cv, w.font, sc_x, 8, 11, shortcut_lbl, 136, 146, 168, DIAG_HUD_W - 6)
 
 		draw_row :: proc(cv: ^Canvas, font: ^Dialog_Font, y: int, label, val: string, vr, vg, vb: u8) {
 			_ = draw_text_aa(cv, font, 10, y, 12, label, 144, 154, 174, 92)

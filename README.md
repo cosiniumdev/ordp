@@ -1,39 +1,40 @@
 # ordp
 
-`ordp` is a Remote Desktop Protocol (RDP) client and server written in [Odin](https://odin-lang.org/).
-The RDP protocol is implemented directly without relying on other libraries such as FreeRDP.
+`ordp` is a Remote Desktop Protocol (RDP) client and server written in
+[Odin](https://odin-lang.org/).
 
 ## Components
 
-- **`ordp`**: Native desktop client for Linux and macOS (SDL3, OpenSSL-3, FFmpeg, Apple VideoToolbox).
-- **`ordpd`**: Headless RDP server for Linux and FreeBSD (OpenSSL-3, with runtime-loaded X11, PAM, and FFmpeg).
-- **`web/ordp.wasm`**: Optional browser RDP client using WebCodecs H.264 and a local WebSocket-to-TLS proxy.
+- **`ordp`**: SDL-3 based desktop client for Linux and macOS.
+- **`ordpd`**: Headless RDP server for X11, on Linux and FreeBSD.
+- **`web/ordp.wasm`**: Browser RDP client using WebSocket.
 
 ## Features
 
 ### Client (`ordp`)
 
-- TLS and CredSSP/NLA (NTLMv2) authentication with interactive password prompt, CA verification, and TOFU certificate pinning.
-- Graphics Pipeline Extension (EGFX) with H.264 AVC420 and AVC444 decoding (Apple VideoToolbox on macOS, FFmpeg CUVID/QSV/V4L2M2M/software on Linux) and ZGFX decompression.
-- HiDPI scaling and dynamic desktop resize.
-- Multi-tab and multi-window sessions with saved connection profiles.
-- Bidirectional clipboard (text, images, and files) with live client-side toggle.
-- Audio playbac, microphone input, and local folder sharing.
+- Authentication and security: TLS, CredSSP/NLA (NTLMv2) authentication, certificate pinning.
+- H.264 AVC420 and AVC444 decoding (Apple VideoToolbox on macOS, FFmpeg CUVID/QSV/V4L2M2M/software on Linux).
+- HiDPI scaling, dynamic desktop resize, resolution locking.
+- Multiple session profiles.
+- Bidirectional clipboard (text, images, and files).
+- Audio: playback, mic input.
+- Local file sharing.
 
 ### Server (`ordpd`)
 
-- Single-port multi-session RDP server compatible with `ordp` and Windows `mstsc.exe`.
-- TLS + PAM and CredSSP/NLA authentication using salted per-user `ResponseKeyNT` credentials (no plaintext passwords stored).
-- Persistent headless X11 sessions (`Xorg` with `xf86-video-dummy` or `Xvfb` fallback via `-displayfd`) with no systemd dependency.
-- Hardware H.264 AVC420 encoding via VA-API (AMD/Intel) and NVENC, software `libx264` fallback, pure-Odin ZGFX fallback, zero-copy MIT-SHM capture, and SIMD color conversion.
-- Multi-user system daemon support with per-session UID/GID privilege drop, FreeBSD `rc.d` script, and kernel-authenticated `--list-sessions` / `--destroy-session` control socket.
-- Bidirectional X11 text clipboard and audio capture.
+- Multi-session RDP server compatible with `ordp` and Windows `mstsc.exe`.
+- TLS + PAM and CredSSP/NLA authentication.
+- Persistent headless X11 sessions.
+- Hardware H.264 AVC420 encoding via VA-API (AMD/Intel) and NVENC, software `libx264` fallback.
+- Multi-user system daemon support.
+- X11 text clipboard and audio capture.
 
 ## Requirements
 
 - [Odin](https://odin-lang.org/) compiler
 - **Client (`ordp`)**: OpenSSL 3, SDL3, FFmpeg (`libavcodec`, `libavutil`)
-- **Server (`ordpd`)**: OpenSSL 3 (compile-time); `Xorg` (`xf86-video-dummy`) or `Xvfb`, X11 shared libraries, and optional FFmpeg / `libpam` / `parec` at runtime
+- **Server (`ordpd`)**: OpenSSL 3 (compile-time); `Xorg` (`xf86-video-dummy`) or `Xvfb`, X11 shared libraries, and optional FFmpeg/`libpam`/`parec` at runtime
 
 ## Build
 
@@ -41,7 +42,7 @@ The RDP protocol is implemented directly without relying on other libraries such
 # Build client (ordp)
 make build
 
-# Build server (ordpd) — links OpenSSL only, works on headless Linux and FreeBSD hosts
+# Build server (ordpd)
 make server
 
 # Build both client and server
