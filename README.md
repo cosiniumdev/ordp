@@ -3,6 +3,8 @@
 `ordp` is a Remote Desktop Protocol (RDP) client and server written in
 [Odin](https://odin-lang.org/).
 
+https://github.com/user-attachments/assets/e0bbca8e-18dd-4e48-a951-c54f969a7539
+
 ## Components
 
 - **`ordp`**: SDL-3 based desktop client for Linux and macOS.
