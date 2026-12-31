@@ -1,3 +1,4 @@
+#+build linux, freebsd
 package server
 
 import "core:fmt"

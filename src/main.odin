@@ -196,6 +196,7 @@ Session :: struct {
 	profile:          config.Profile,
 	label:            string,
 	tr:               tls.Transport,
+	pq_tun:           ^tls.PQ_Tunnel,
 	disp:             display.Display,
 	fr:               Frame_Reader,
 	frame_payload:    [dynamic]u8,
@@ -834,6 +835,10 @@ session_destroy :: proc(s: ^Session) {
 		return
 	}
 	tls.transport_close(&s.tr)
+	if s.pq_tun != nil {
+		tls.pq_tunnel_stop(s.pq_tun)
+		s.pq_tun = nil
+	}
 	display.display_destroy(&s.disp)
 	dvc.manager_destroy(&s.dvc_mgr)
 	cliprdr.client_destroy(&s.clip)
@@ -886,8 +891,95 @@ session_connect :: proc(
 		width, height, desktop_scale = display.clamp_rdp_dimensions(raw_w, raw_h, density)
 	}
 
+	pinned_sha256 := ""
+	defer if len(pinned_sha256) > 0 { delete(pinned_sha256) }
+
+	pq_tun: ^tls.PQ_Tunnel = nil
+	keep_pq_tun := false
+	defer {
+		if !keep_pq_tun && pq_tun != nil {
+			tls.pq_tunnel_stop(pq_tun)
+		}
+	}
+
+	connect_host := prof.host
+	connect_port := port
+	if prof.pq_tunnel {
+		fmt.printf("[ordp] opening outer PQ-TLS tunnel to %s:%d...\n", prof.host, port)
+		tun, terr := tls.pq_tunnel_connect(prof.host, port, verbose)
+		if terr != .None {
+			fmt.eprintf("[ordp] PQ-TLS tunnel failed: %v\n", terr)
+			return nil, false, false, fmt.tprintf("Could not establish PQ-TLS tunnel to %s:%d (%v)", prof.host, port, terr)
+		}
+		pq_tun = tun
+
+		grp := tun.tls_group if len(tun.tls_group) > 0 else "-"
+		ckt := tun.cert_key_type if len(tun.cert_key_type) > 0 else "-"
+		fmt.printf("[ordp] outer PQ-TLS established (%s / %s / group=%s / cert=%s)\n",
+			tun.tls_version, tun.tls_cipher, grp, ckt)
+
+		// Verify/pin the outer PQ-TLS certificate BEFORE relaying any RDP traffic or credentials.
+		if tun.outer_tr.cert_ca_verified {
+			if verbose {
+				fmt.printf("[tls] (%s) PQ-tunnel certificate verified by system CA trust chain\n", prof.host)
+			}
+		} else {
+			sha256_owned := config.format_sha256_colon(tun.outer_tr.peer_cert_sha256, context.allocator)
+			defer delete(sha256_owned)
+
+			existing_pin, has_pin := config.store_find_cert_pin(&app.store, prof.host, port)
+			if !has_pin && len(prof.cert_sha256) > 0 {
+				existing_pin = prof.cert_sha256
+				has_pin = true
+			}
+
+			if has_pin && config.fingerprints_equal(existing_pin, sha256_owned) {
+				if verbose {
+					fmt.printf("[tls] (%s) PQ-tunnel certificate matches pinned SHA-256 in %s\n", prof.host, app.store.path)
+				}
+				pinned_sha256 = strings.clone(sha256_owned)
+			} else {
+				pinned_copy := strings.clone(existing_pin) if has_pin else ""
+				defer if len(pinned_copy) > 0 { delete(pinned_copy) }
+
+				cinfo := display.Cert_Prompt_Info {
+					host          = prof.host,
+					port          = port,
+					subject       = tun.outer_tr.cert_subject,
+					issuer        = tun.outer_tr.cert_issuer,
+					verify_error  = tun.outer_tr.cert_verify_error,
+					sha256_colon  = sha256_owned,
+					pinned_sha256 = pinned_copy,
+				}
+				accepted := display.prompt_certificate_trust(
+					cinfo,
+					shared_font = &app.font if app.font_loaded else nil,
+					on_tick = app_tick_background if len(app.windows) > 0 else nil,
+					on_tick_data = rawptr(app),
+					verbose = verbose,
+				)
+				if !accepted {
+					fmt.eprintf("[tls] (%s) PQ-tunnel certificate rejected by user\n", prof.host)
+					return nil, false, false, "PQ-TLS tunnel certificate rejected by user"
+				}
+
+				pinned_sha256 = strings.clone(sha256_owned)
+				config.store_pin_cert(&app.store, prof, pinned_sha256)
+				_ = config.store_save(&app.store)
+				fmt.printf("[tls] (%s) PQ-tunnel certificate pinned to %s\n", prof.host, app.store.path)
+			}
+		}
+
+		local_port, rerr := tls.pq_tunnel_begin_relay(tun)
+		if rerr != .None {
+			return nil, false, false, fmt.tprintf("Failed to start local PQ-TLS relay (%v)", rerr)
+		}
+		connect_host = "127.0.0.1"
+		connect_port = local_port
+	}
+
 	fmt.printf("[ordp] connecting to %s:%d (%dx%d @ %d%%)...\n", prof.host, port, width, height, desktop_scale)
-	tr, conn_err := tls.transport_connect(prof.host, port, verbose)
+	tr, conn_err := tls.transport_connect(connect_host, connect_port, verbose)
 	if conn_err != .None {
 		fmt.eprintf("[ordp] TCP connect failed: %v\n", conn_err)
 		return nil, false, false, fmt.tprintf("Could not connect to %s:%d (%v)", prof.host, port, conn_err)
@@ -932,8 +1024,6 @@ session_connect :: proc(
 	}
 
 	// 2. Upgrade TCP socket to TLS via OpenSSL + verify CA trust chain or pinned certificate.
-	pinned_sha256 := ""
-	defer if len(pinned_sha256) > 0 { delete(pinned_sha256) }
 	if (confirm.selected_protocol & (pdu.SEC_PROTOCOL_SSL | pdu.SEC_PROTOCOL_HYBRID)) != 0 {
 		if tls_err := tls.transport_upgrade_tls(&tr); tls_err != .None {
 			return nil, false, false, fmt.tprintf("TLS handshake failed (%v)", tls_err)
@@ -941,7 +1031,12 @@ session_connect :: proc(
 		fmt.println("[ordp] TLS handshake complete")
 
 		// Verify server certificate BEFORE sending any credentials (CredSSP / Client Info).
-		if tr.cert_ca_verified {
+		// When --pq-tunnel is active, the outer PQ-TLS server certificate was already verified/pinned above.
+		if prof.pq_tunnel {
+			if verbose {
+				fmt.printf("[tls] (%s) inner RDP TLS established inside PQ-TLS tunnel\n", prof.host)
+			}
+		} else if tr.cert_ca_verified {
 			if verbose {
 				fmt.printf("[tls] (%s) certificate verified by system CA trust chain\n", prof.host)
 			}
@@ -1181,6 +1276,8 @@ session_connect :: proc(
 	s.label = config.profile_display_label(s.profile, context.allocator)
 	s.tr = tr
 	keep_tr = true
+	s.pq_tun = pq_tun
+	keep_pq_tun = true
 	s.fr = Frame_Reader{buf = make([dynamic]u8, 0, 65536)}
 	s.frame_payload = make([dynamic]u8, 0, 65536)
 	s.dvc_mgr = dvc.manager_init()
@@ -1743,10 +1840,26 @@ app_build_diag_snapshot :: proc(cw: ^Client_Window, s: ^Session) -> display.Diag
 	host_port := fmt.tprintf("%s:%d", s.profile.host, port)
 
 	tls_info: string
-	if s.tr.tls_active {
+	if s.pq_tun != nil {
+		ver := s.pq_tun.tls_version if len(s.pq_tun.tls_version) > 0 else "TLS"
+		trust := "CA verified" if s.pq_tun.cert_ca_verified else "Pinned"
+		if len(s.pq_tun.tls_group) > 0 && len(s.pq_tun.cert_key_type) > 0 {
+			tls_info = fmt.tprintf("PQ-Tunnel %s %s (%s, %s)", ver, s.pq_tun.tls_group, s.pq_tun.cert_key_type, trust)
+		} else if len(s.pq_tun.tls_group) > 0 {
+			tls_info = fmt.tprintf("PQ-Tunnel %s %s (%s)", ver, s.pq_tun.tls_group, trust)
+		} else {
+			tls_info = fmt.tprintf("PQ-Tunnel %s (%s)", ver, trust)
+		}
+	} else if s.tr.tls_active {
 		ver := s.tr.tls_version if len(s.tr.tls_version) > 0 else "TLS"
 		trust := "CA verified" if s.tr.cert_ca_verified else "Pinned"
-		tls_info = fmt.tprintf("%s (%s)", ver, trust)
+		if len(s.tr.tls_group) > 0 && len(s.tr.cert_key_type) > 0 {
+			tls_info = fmt.tprintf("%s %s (%s, %s)", ver, s.tr.tls_group, s.tr.cert_key_type, trust)
+		} else if len(s.tr.tls_group) > 0 {
+			tls_info = fmt.tprintf("%s %s (%s)", ver, s.tr.tls_group, trust)
+		} else {
+			tls_info = fmt.tprintf("%s (%s)", ver, trust)
+		}
 	} else {
 		tls_info = "Standard RDP"
 	}
@@ -1829,6 +1942,10 @@ session_enter_reconnect :: proc(s: ^Session, app: ^App, cw: ^Client_Window) {
 	// Clear local pressed-key tracking without writing to the already-closed socket.
 	_ = display.display_release_all_keys(&s.disp, context.temp_allocator)
 	tls.transport_close(&s.tr)
+	if s.pq_tun != nil {
+		tls.pq_tunnel_stop(s.pq_tun)
+		s.pq_tun = nil
+	}
 	if app.mic_owner == s && app.audio_inited {
 		audio.recorder_close(&app.audio_recorder)
 		app.mic_owner = nil
@@ -1886,8 +2003,13 @@ session_attempt_reconnect :: proc(s: ^Session, app: ^App, cw: ^Client_Window) ->
 	if ok && fresh != nil {
 		// Swap live transport & channel IDs into existing Session while keeping its Display & tab intact.
 		tls.transport_close(&s.tr)
+		if s.pq_tun != nil {
+			tls.pq_tunnel_stop(s.pq_tun)
+		}
 		s.tr = fresh.tr
 		fresh.tr = {}
+		s.pq_tun = fresh.pq_tun
+		fresh.pq_tun = nil
 
 		s.user_id = fresh.user_id
 		s.io_channel_id = fresh.io_channel_id
@@ -2113,6 +2235,7 @@ print_usage :: proc() {
 	fmt.println("      --no-clipboard            Start with shared clipboard blocked (toggle live with Ctrl+Alt+C)")
 	fmt.println("      --no-hidpi                Disable Retina/HiDPI remote scaling (render 1x logical size)")
 	fmt.println("      --hidpi                   Enable Retina/HiDPI remote scaling (overrides saved profile)")
+	fmt.println("      --pq-tunnel               Wrap RDP inside an outer PQ-TLS 1.3 tunnel (for ordpd Windows proxy)")
 	fmt.println("  -v, --verbose                 Verbose protocol & performance logging")
 	fmt.println("Shortcuts: Ctrl+Alt+Enter/Cmd+Ctrl+F (fullscreen), Ctrl+Alt+G (grab), Ctrl+Alt+C (clipboard),")
 	fmt.println("           Ctrl+Alt+I (diagnostics), Ctrl+Alt+T (new tab), Ctrl+Alt+N (new window),")
@@ -2188,6 +2311,8 @@ main :: proc() {
 	no_clipboard_flag := false
 	no_hidpi_set := false
 	no_hidpi_flag := false
+	pq_tunnel_set := false
+	pq_tunnel_flag := false
 	list_profiles := false
 	verbose := false
 
@@ -2235,6 +2360,12 @@ main :: proc() {
 		} else if arg == "--hidpi" {
 			no_hidpi_set = true
 			no_hidpi_flag = false
+		} else if arg == "--pq-tunnel" {
+			pq_tunnel_set = true
+			pq_tunnel_flag = true
+		} else if arg == "--no-pq-tunnel" {
+			pq_tunnel_set = true
+			pq_tunnel_flag = false
 		} else if arg == "--profile" || arg == "--name" {
 			if i + 1 >= len(os.args) {
 				fmt.eprintln("[ordp] missing value after --profile")
@@ -2407,6 +2538,9 @@ main :: proc() {
 	}
 	if no_hidpi_set {
 		prof.no_hidpi = no_hidpi_flag
+	}
+	if pq_tunnel_set {
+		prof.pq_tunnel = pq_tunnel_flag
 	}
 
 	password, pw_owned, has_pw, pw_fatal := try_load_password(password_file)

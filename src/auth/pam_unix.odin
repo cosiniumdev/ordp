@@ -1,4 +1,4 @@
-#+build linux, freebsd
+#+build linux, freebsd, darwin
 package auth
 
 import "core:c"
@@ -7,7 +7,7 @@ import "core:dynlib"
 import "core:mem"
 import "core:strings"
 
-// Runtime-loaded PAM authentication for Linux (Linux-PAM) and FreeBSD (OpenPAM).
+// Runtime-loaded PAM authentication for Linux (Linux-PAM), FreeBSD (OpenPAM), and macOS (OpenPAM).
 // Loaded via dlopen so ordpd compiles without requiring libpam development headers
 // and degrades cleanly if libpam is absent.
 
@@ -80,7 +80,11 @@ pam_load :: proc() -> bool {
 	}
 	g_pam.loaded = true
 
-	candidates := [?]string{"libpam.so.0", "libpam.so.6", "libpam.so"}
+	when ODIN_OS == .Darwin {
+		candidates := [?]string{"libpam.2.dylib", "/usr/lib/libpam.2.dylib", "libpam.dylib"}
+	} else {
+		candidates := [?]string{"libpam.so.0", "libpam.so.6", "libpam.so"}
+	}
 	lib: dynlib.Library
 	found := false
 	for name in candidates {

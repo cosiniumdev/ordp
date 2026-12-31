@@ -4,16 +4,19 @@ import "core:c"
 import "core:crypto"
 import "core:fmt"
 import "core:mem"
-import "core:net"
 import "core:os"
 import "core:slice"
 import "core:strings"
-import "core:sys/posix"
 
-// Server-side TCP listener, OpenSSL 3 TLS acceptor, and self-signed RSA-2048 certificate generator.
+// Server-side OpenSSL 3 TLS acceptor and self-signed certificate generator (RSA/ECDSA/Ed25519/ML-DSA).
 
-foreign import libssl "system:ssl"
-foreign import libcrypto "system:crypto"
+when ODIN_OS == .Windows {
+	foreign import libssl "system:libssl"
+	foreign import libcrypto "system:libcrypto"
+} else {
+	foreign import libssl "system:ssl"
+	foreign import libcrypto "system:crypto"
+}
 
 EVP_PKEY :: struct {}
 BIO :: struct {}
@@ -72,15 +75,22 @@ foreign libcrypto {
 }
 
 Server_TLS :: struct {
-	ctx:         ^SSL_CTX,
-	pubkey:      []u8,   // Server leaf SubjectPublicKeyInfo BIT STRING (for CredSSP pubKeyAuth)
-	cert_sha256: [32]u8, // Server leaf SHA-256 digest (for NTLMv2 Channel Bindings / logging)
-	verbose:     bool,
-	allocator:   mem.Allocator,
+	ctx:           ^SSL_CTX,
+	pubkey:        []u8,   // Server leaf SubjectPublicKeyInfo BIT STRING (for CredSSP pubKeyAuth)
+	cert_sha256:   [32]u8, // Server leaf SHA-256 digest (for NTLMv2 Channel Bindings / logging)
+	cert_key_type: string, // Loaded/generated leaf public-key algorithm (e.g. RSA, ED25519, ML-DSA-65)
+	verbose:       bool,
+	allocator:     mem.Allocator,
 }
 
 @(private)
-extract_x509_metadata :: proc(cert: ^X509, pubkey_out: ^[]u8, sha256_out: ^[32]u8, allocator: mem.Allocator) -> bool {
+extract_x509_metadata :: proc(
+	cert: ^X509,
+	pubkey_out: ^[]u8,
+	sha256_out: ^[32]u8,
+	key_type_out: ^string,
+	allocator: mem.Allocator,
+) -> bool {
 	md_len: c.uint = 0
 	if X509_digest(cert, EVP_sha256(), raw_data(sha256_out[:]), &md_len) != 1 || md_len != 32 {
 		return false
@@ -95,13 +105,63 @@ extract_x509_metadata :: proc(cert: ^X509, pubkey_out: ^[]u8, sha256_out: ^[32]u
 		return false
 	}
 	pubkey_out^ = slice.clone(pk_ptr[:int(pk_len)], allocator)
+	if pk := X509_get0_pubkey(cert); pk != nil {
+		if tname := EVP_PKEY_get0_type_name(pk); tname != nil {
+			key_type_out^ = strings.clone(string(tname), allocator)
+		}
+	}
 	return true
 }
 
 @(private)
-generate_self_signed_cert :: proc(cn: string, cert_path, key_path: string) -> (cert: ^X509, pkey: ^EVP_PKEY, ok: bool) {
-	pkey = EVP_PKEY_Q_keygen(nil, nil, "RSA", c.size_t(2048))
+canonical_cert_type :: proc(spec: string) -> (alg: string, ok: bool) {
+	lower := strings.to_lower(strings.trim_space(spec), context.temp_allocator)
+	switch lower {
+	case "", "rsa", "rsa2048":
+		return "RSA", true
+	case "ecdsa", "ec", "p256", "prime256v1":
+		return "EC", true
+	case "ed25519":
+		return "ED25519", true
+	case "mldsa44", "ml-dsa-44":
+		return "ML-DSA-44", true
+	case "mldsa65", "ml-dsa-65":
+		return "ML-DSA-65", true
+	case "mldsa87", "ml-dsa-87":
+		return "ML-DSA-87", true
+	}
+	return "", false
+}
+
+@(private)
+generate_self_signed_cert :: proc(cn, cert_type, cert_path, key_path: string) -> (cert: ^X509, pkey: ^EVP_PKEY, ok: bool) {
+	alg, alg_ok := canonical_cert_type(cert_type)
+	if !alg_ok {
+		fmt.eprintf("[tls] unsupported cert-type '%s' (expected rsa|ecdsa|ed25519|mldsa44|mldsa65|mldsa87)\n", cert_type)
+		return nil, nil, false
+	}
+
+	sign_md: ^EVP_MD = EVP_sha256()
+	switch alg {
+	case "RSA":
+		pkey = EVP_PKEY_Q_keygen(nil, nil, "RSA", c.size_t(2048))
+	case "EC":
+		pkey = EVP_PKEY_Q_keygen(nil, nil, "EC", cstring("P-256"))
+	case "ED25519":
+		pkey = EVP_PKEY_Q_keygen(nil, nil, "ED25519")
+		sign_md = nil
+	case "ML-DSA-44":
+		pkey = EVP_PKEY_Q_keygen(nil, nil, "ML-DSA-44")
+		sign_md = nil
+	case "ML-DSA-65":
+		pkey = EVP_PKEY_Q_keygen(nil, nil, "ML-DSA-65")
+		sign_md = nil
+	case "ML-DSA-87":
+		pkey = EVP_PKEY_Q_keygen(nil, nil, "ML-DSA-87")
+		sign_md = nil
+	}
 	if pkey == nil {
+		fmt.eprintf("[tls] failed to generate %s key (ML-DSA requires OpenSSL 3.5+)\n", alg)
 		log_openssl_errors("[tls] EVP_PKEY_Q_keygen")
 		return nil, nil, false
 	}
@@ -130,7 +190,7 @@ generate_self_signed_cert :: proc(cn: string, cert_path, key_path: string) -> (c
 		_ = X509_set_issuer_name(cert, subj)
 	}
 
-	if X509_sign(cert, pkey, EVP_sha256()) == 0 {
+	if X509_sign(cert, pkey, sign_md) == 0 {
 		log_openssl_errors("[tls] X509_sign")
 		X509_free(cert)
 		EVP_PKEY_free(pkey)
@@ -154,21 +214,29 @@ generate_self_signed_cert :: proc(cn: string, cert_path, key_path: string) -> (c
 		if bio := BIO_new_file(c_key, "w"); bio != nil {
 			_ = PEM_write_bio_PrivateKey(bio, pkey, nil, nil, 0, nil, nil)
 			_ = BIO_free(bio)
-			_ = posix.chmod(c_key, {.IRUSR, .IWUSR}) // 0600 private key
+			restrict_key_file_perms(key_path)
 		}
 	}
 
 	return cert, pkey, true
 }
 
-// Initialize a server TLS context from PEM cert/key files, or auto-generate a self-signed RSA-2048 cert if missing.
+// Initialize a server TLS context from PEM cert/key files, or auto-generate a self-signed cert
+// of `cert_type` (`rsa`, `ecdsa`, `ed25519`, `mldsa44`, `mldsa65`, `mldsa87`) if missing.
 server_tls_init :: proc(
 	cert_path := "",
 	key_path := "",
 	common_name := "ordpd",
 	verbose := false,
+	cert_type := "",
 	allocator := context.allocator,
 ) -> (st: Server_TLS, err: Error) {
+	if len(cert_type) > 0 {
+		if _, ok := canonical_cert_type(cert_type); !ok {
+			fmt.eprintf("[tls] unsupported cert-type '%s' (expected rsa|ecdsa|ed25519|mldsa44|mldsa65|mldsa87)\n", cert_type)
+			return st, .TLS_Init_Failed
+		}
+	}
 	method := TLS_server_method()
 	if method == nil {
 		log_openssl_errors("[tls] TLS_server_method")
@@ -194,7 +262,7 @@ server_tls_init :: proc(
 				defer _ = BIO_free(bio)
 				if x := PEM_read_bio_X509(bio, nil, nil, nil); x != nil {
 					defer X509_free(x)
-					if extract_x509_metadata(x, &st.pubkey, &st.cert_sha256, allocator) {
+					if extract_x509_metadata(x, &st.pubkey, &st.cert_sha256, &st.cert_key_type, allocator) {
 						loaded_existing = true
 					}
 				}
@@ -205,7 +273,7 @@ server_tls_init :: proc(
 	}
 
 	if !loaded_existing {
-		cert, pkey, gen_ok := generate_self_signed_cert(common_name, cert_path, key_path)
+		cert, pkey, gen_ok := generate_self_signed_cert(common_name, cert_type, cert_path, key_path)
 		if !gen_ok {
 			return st, .TLS_Init_Failed
 		}
@@ -216,14 +284,22 @@ server_tls_init :: proc(
 			log_openssl_errors("[tls] SSL_CTX_use_certificate/PrivateKey")
 			return st, .TLS_Init_Failed
 		}
-		if !extract_x509_metadata(cert, &st.pubkey, &st.cert_sha256, allocator) {
+		if !extract_x509_metadata(cert, &st.pubkey, &st.cert_sha256, &st.cert_key_type, allocator) {
 			return st, .TLS_Init_Failed
 		}
 		if verbose {
-			fmt.printf("[tls] generated self-signed RSA-2048 certificate (CN=%s)\n", common_name)
+			fmt.printf("[tls] generated self-signed %s certificate (CN=%s)\n", st.cert_key_type, common_name)
 		}
-	} else if verbose {
-		fmt.printf("[tls] loaded TLS certificate from %s\n", cert_path)
+	} else {
+		if len(cert_type) > 0 {
+			if want, ok := canonical_cert_type(cert_type); ok && !strings.equal_fold(want, st.cert_key_type) {
+				fmt.eprintf("[tls] note: loaded existing %s cert from %s (--cert-type %s applies when generating a new cert; pass --cert/--key or remove the old files)\n",
+					st.cert_key_type, cert_path, cert_type)
+			}
+		}
+		if verbose {
+			fmt.printf("[tls] loaded %s TLS certificate from %s\n", st.cert_key_type, cert_path)
+		}
 	}
 
 	st.ctx = ctx
@@ -242,105 +318,10 @@ server_tls_destroy :: proc(st: ^Server_TLS) {
 		delete(st.pubkey, st.allocator)
 		st.pubkey = nil
 	}
-}
-
-// ============================================================================
-// POSIX TCP Listener & Server TLS Handshake
-// ============================================================================
-
-Listener :: struct {
-	fd:    posix.FD,
-	port:  u16,
-	bound: bool,
-}
-
-listener_bind :: proc(bind_addr: string, port: u16) -> (ln: Listener, err: Error) {
-	host_cstr: cstring = nil
-	if len(bind_addr) > 0 && bind_addr != "0.0.0.0" && bind_addr != "*" {
-		host_cstr = strings.clone_to_cstring(bind_addr, context.temp_allocator)
+	if len(st.cert_key_type) > 0 {
+		delete(st.cert_key_type, st.allocator)
+		st.cert_key_type = ""
 	}
-	port_cstr := strings.clone_to_cstring(fmt.tprintf("%d", port), context.temp_allocator)
-
-	hints: posix.addrinfo
-	hints.ai_family = .INET
-	hints.ai_socktype = .STREAM
-	hints.ai_flags = {.PASSIVE}
-
-	res: ^posix.addrinfo = nil
-	if posix.getaddrinfo(host_cstr, port_cstr, &hints, &res) != nil || res == nil {
-		return ln, .Resolve_Failed
-	}
-	defer posix.freeaddrinfo(res)
-
-	fd := posix.socket(res.ai_family, res.ai_socktype, res.ai_protocol)
-	if fd < 0 {
-		return ln, .IO_Error
-	}
-
-	reuse: c.int = 1
-	_ = posix.setsockopt(fd, posix.SOL_SOCKET, .REUSEADDR, &reuse, size_of(reuse))
-
-	if posix.bind(fd, res.ai_addr, res.ai_addrlen) != .OK {
-		fmt.eprintf("[tls] bind(%s:%d) failed: %s\n", bind_addr, port, posix.strerror(posix.errno()))
-		posix.close(fd)
-		return ln, .IO_Error
-	}
-	if posix.listen(fd, 16) != .OK {
-		fmt.eprintf("[tls] listen(%s:%d) failed: %s\n", bind_addr, port, posix.strerror(posix.errno()))
-		posix.close(fd)
-		return ln, .IO_Error
-	}
-
-	// Resolve actual bound port (supports port=0 ephemeral port binding for tests).
-	bound_port := port
-	if port == 0 {
-		sa: posix.sockaddr_in
-		salen := posix.socklen_t(size_of(sa))
-		if posix.getsockname(fd, cast(^posix.sockaddr)&sa, &salen) == .OK {
-			bound_port = u16(sa.sin_port)
-		}
-	}
-
-	return Listener{fd = fd, port = bound_port, bound = true}, .None
-}
-
-listener_close :: proc(ln: ^Listener) {
-	if ln.bound {
-		posix.close(ln.fd)
-		ln.bound = false
-	}
-}
-
-listener_accept :: proc(ln: ^Listener, verbose := false) -> (t: Transport, peer_ip: string, err: Error) {
-	if !ln.bound {
-		return t, "", .IO_Error
-	}
-	sa: posix.sockaddr_storage
-	salen := posix.socklen_t(size_of(sa))
-	cfd := posix.accept(ln.fd, cast(^posix.sockaddr)&sa, &salen)
-	if cfd < 0 {
-		return t, "", .IO_Error
-	}
-
-	addr_buf: [64]u8
-	peer := "unknown"
-	if sa.ss_family == .INET {
-		sin := cast(^posix.sockaddr_in)&sa
-		if s := posix.inet_ntop(.INET, &sin.sin_addr, raw_data(addr_buf[:]), len(addr_buf)); s != nil {
-			peer = strings.clone(string(s), context.temp_allocator)
-		}
-	} else if sa.ss_family == .INET6 {
-		sin6 := cast(^posix.sockaddr_in6)&sa
-		if s := posix.inet_ntop(.INET6, &sin6.sin6_addr, raw_data(addr_buf[:]), len(addr_buf)); s != nil {
-			peer = strings.clone(string(s), context.temp_allocator)
-		}
-	}
-
-	t.sock = net.TCP_Socket(cfd)
-	t.connected = true
-	t.verbose = verbose
-	_ = net.set_option(t.sock, .TCP_Nodelay, true)
-	return t, peer, .None
 }
 
 // Upgrade an accepted server TCP connection to TLS using a shared Server_TLS context.
@@ -380,6 +361,14 @@ transport_accept_tls :: proc(t: ^Transport, srv: ^Server_TLS) -> Error {
 		if cname := SSL_CIPHER_get_name(cipher); cname != nil {
 			t.tls_cipher = strings.clone(string(cname))
 		}
+	}
+	if gid := SSL_ctrl(ssl, SSL_CTRL_GET_NEGOTIATED_GROUP, 0, nil); gid > 0 {
+		if gname := SSL_group_to_name(ssl, c.int(gid)); gname != nil {
+			t.tls_group = strings.clone(string(gname))
+		}
+	}
+	if len(srv.cert_key_type) > 0 {
+		t.cert_key_type = strings.clone(srv.cert_key_type)
 	}
 	return .None
 }

@@ -1,4 +1,4 @@
-#+build !js
+#+build linux, freebsd
 package server
 
 import "core:fmt"
@@ -661,4 +661,64 @@ test_multiuser_identity_peercred_and_uid_isolation :: proc(t: ^testing.T) {
 	// Root can destroy bob's remaining session
 	testing.expect_value(t, session_mgr_destroy_target_for_uid(&mgr, "bob", posix.uid_t(0)), 1)
 	testing.expect_value(t, len(mgr.sessions), 0)
+}
+
+@(test)
+test_tls13_pq_mldsa65_and_group_visibility :: proc(t: ^testing.T) {
+	// Generate an ephemeral ML-DSA-65 post-quantum certificate (skips cleanly on OpenSSL < 3.5).
+	srv_tls, tls_err := tls.server_tls_init("", "", "ordpd-pq", false, "mldsa65")
+	if tls_err != .None {
+		return
+	}
+	defer tls.server_tls_destroy(&srv_tls)
+	testing.expect_value(t, srv_tls.cert_key_type, "ML-DSA-65")
+	testing.expect(t, len(srv_tls.pubkey) > 1000) // ML-DSA-65 SPKI public key is 1952 bytes
+
+	ln, berr := tls.listener_bind("127.0.0.1", 0)
+	testing.expect_value(t, berr, tls.Error.None)
+	defer tls.listener_close(&ln)
+
+	Srv_Result :: struct {
+		ln:      ^tls.Listener,
+		srv_tls: ^tls.Server_TLS,
+		group:   string,
+		err:     tls.Error,
+	}
+	sr := Srv_Result{ln = &ln, srv_tls = &srv_tls}
+	th := thread.create(proc(th: ^thread.Thread) {
+		r := cast(^Srv_Result)th.data
+		str, _, aerr := tls.listener_accept(r.ln, false)
+		if aerr != .None {
+			r.err = aerr
+			return
+		}
+		defer tls.transport_close(&str)
+		r.err = tls.transport_accept_tls(&str, r.srv_tls)
+		if r.err == .None {
+			r.group = strings.clone(str.tls_group)
+			// Keep socket open briefly until client closes cleanly
+			b: [1]u8
+			_, _ = tls.transport_read(&str, b[:])
+		}
+	})
+	th.data = &sr
+	th.init_context = context
+	thread.start(th)
+	defer {
+		thread.join(th)
+		thread.destroy(th)
+		delete(sr.group)
+	}
+
+	ctr, cerr := tls.transport_connect("127.0.0.1", ln.port, false)
+	testing.expect_value(t, cerr, tls.Error.None)
+	defer tls.transport_close(&ctr)
+
+	uerr := tls.transport_upgrade_tls(&ctr)
+	testing.expect_value(t, uerr, tls.Error.None)
+	testing.expect_value(t, ctr.tls_version, "TLSv1.3")
+	testing.expect_value(t, ctr.cert_key_type, "ML-DSA-65")
+	testing.expect(t, strings.contains(ctr.tls_group, "MLKEM"))
+	testing.expect(t, slice.equal(ctr.peer_pubkey, srv_tls.pubkey))
+	fmt.printf("[pq-test] negotiated %s / %s / group=%s / cert=%s\n", ctr.tls_version, ctr.tls_cipher, ctr.tls_group, ctr.cert_key_type)
 }

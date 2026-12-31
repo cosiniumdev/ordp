@@ -1,3 +1,4 @@
+#+build !windows
 package server
 
 import "core:fmt"
@@ -44,6 +45,7 @@ print_usage :: proc() {
 	fmt.println("  --runtime-dir <dir>            Runtime dir for .Xauthority & control socket")
 	fmt.println("  --cert <path>                  TLS certificate PEM (default: ~/.config/ordp/server.crt)")
 	fmt.println("  --key <path>                   TLS private key PEM (default: ~/.config/ordp/server.key)")
+	fmt.println("  --cert-type <type>             Auto-generated cert type: rsa|ecdsa|ed25519|mldsa44|mldsa65|mldsa87 (default: rsa)")
 	fmt.println("  --ntlm-db <path>               NTLMv2 ResponseKeyNT DB (default: ~/.config/ordp/server.ntlm)")
 	fmt.println("  --set-password <user> [dom]    Store salted ResponseKeyNT in NTLM DB")
 	fmt.println("  --list-sessions                List active persistent sessions on running ordpd")
@@ -52,6 +54,7 @@ print_usage :: proc() {
 	fmt.println("  --pam-service <name>           PAM service name (default: login)")
 	fmt.println("  --no-pam                       Disable PAM check (authenticate via NTLM DB only)")
 	fmt.println("  --allow-root-login             Allow root RDP logins when running as system daemon")
+	fmt.println("  --proxy <host:port>            Run in PQ-TLS proxy mode forwarding to <host:port>")
 	fmt.println("  --once                         Serve a single client connection then exit")
 	fmt.println("  -v, --verbose                  Enable verbose protocol logging")
 	fmt.println("  -h, --help                     Show this help")
@@ -128,7 +131,7 @@ Client_Thread_Args :: struct {
 	cfg:         ^Server_Config,
 	srv_tls:     ^tls.Server_TLS,
 	ntlm_store:  ^auth.NTLM_User_Store,
-	session_mgr: ^Session_Manager,
+	session_mgr: ^Session_Manager_Arg,
 }
 
 @(private)
@@ -145,6 +148,12 @@ main :: proc() {
 	// Ignore SIGPIPE so a client dropping the socket mid-write never kills the server.
 	_ = posix.signal(.SIGPIPE, cast(proc "c" (posix.Signal))posix.SIG_IGN)
 
+	when ODIN_OS == .Darwin {
+		init_runtime_dir := strings.clone("/tmp")
+	} else {
+		init_runtime_dir := default_runtime_dir()
+	}
+
 	cfg := Server_Config {
 		listen_addr  = "0.0.0.0",
 		listen_port  = 3389,
@@ -157,7 +166,7 @@ main :: proc() {
 		backend      = .Auto,
 		encoder_mode = .Auto,
 		crf          = 24,
-		runtime_dir  = default_runtime_dir(),
+		runtime_dir  = init_runtime_dir,
 	}
 	defer {
 		delete(cfg.cert_path)
@@ -173,6 +182,9 @@ main :: proc() {
 	destroy_session_target := ""
 	explicit_runtime_dir := false
 	allow_root_login := false
+	proxy_target_host := ""
+	proxy_target_port := u16(0)
+	proxy_mode := false
 
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
@@ -187,6 +199,20 @@ main :: proc() {
 			cfg.use_pam = false
 		case "--allow-root-login":
 			allow_root_login = true
+		case "--proxy":
+			if i + 1 >= len(args) {
+				fmt.eprintln("[ordpd] --proxy requires <host:port>")
+				os.exit(1)
+			}
+			i += 1
+			ph, pp, _, pok := parse_host_port(args[i], "127.0.0.1", 3389)
+			if !pok || pp == 0 {
+				fmt.eprintf("[ordpd] invalid --proxy target: %s\n", args[i])
+				os.exit(1)
+			}
+			proxy_target_host = ph
+			proxy_target_port = pp
+			proxy_mode = true
 		case "--no-clipboard":
 			cfg.no_clipboard = true
 		case "--no-audio":
@@ -234,10 +260,12 @@ main :: proc() {
 				cfg.backend = .Xorg
 			case "xvfb":
 				cfg.backend = .Xvfb
+			case "macos", "sck":
+				cfg.backend = .MacOS
 			case "test":
 				cfg.backend = .Test
 			case:
-				fmt.eprintf("[ordpd] invalid --backend: %s (expected auto|xorg|xvfb|test)\n", args[i])
+				fmt.eprintf("[ordpd] invalid --backend: %s (expected auto|xorg|xvfb|macos|test)\n", args[i])
 				os.exit(1)
 			}
 		case "--encoder":
@@ -252,12 +280,14 @@ main :: proc() {
 				cfg.encoder_mode = .VAAPI
 			case "nvenc":
 				cfg.encoder_mode = .NVENC
+			case "videotoolbox", "vt":
+				cfg.encoder_mode = .VideoToolbox
 			case "x264", "libx264":
 				cfg.encoder_mode = .X264
 			case "none", "zgfx", "off":
 				cfg.encoder_mode = .None
 			case:
-				fmt.eprintf("[ordpd] invalid --encoder: %s (expected auto|vaapi|nvenc|x264|none)\n", args[i])
+				fmt.eprintf("[ordpd] invalid --encoder: %s (expected auto|vaapi|nvenc|videotoolbox|x264|none)\n", args[i])
 				os.exit(1)
 			}
 		case "--vaapi-device":
@@ -304,6 +334,12 @@ main :: proc() {
 			i += 1
 			delete(cfg.key_path)
 			cfg.key_path = strings.clone(args[i])
+		case "--cert-type":
+			if i + 1 >= len(args) {
+				os.exit(1)
+			}
+			i += 1
+			cfg.cert_type = args[i]
 		case "--ntlm-db":
 			if i + 1 >= len(args) {
 				os.exit(1)
@@ -352,27 +388,34 @@ main :: proc() {
 		}
 	}
 
-	// Control-client subcommands (talk to running ordpd via Unix socket)
-	if list_sessions_mode {
-		reply, ok := control_send_command_auto(cfg.runtime_dir, explicit_runtime_dir, "LIST")
-		if !ok {
-			fmt.eprintf("[ordpd] could not connect to control socket in %s (is ordpd running?)\n", cfg.runtime_dir)
-			os.exit(1)
+	// Control-client subcommands (talk to running ordpd via Unix socket on Linux/FreeBSD)
+	when ODIN_OS == .Darwin {
+		if list_sessions_mode || len(destroy_session_target) > 0 {
+			fmt.println("[ordpd] macOS runs in single-user current-session mode (no persistent headless sessions to list/destroy).")
+			return
 		}
-		defer delete(reply)
-		fmt.print(reply)
-		return
-	}
-	if len(destroy_session_target) > 0 {
-		cmd := fmt.tprintf("DESTROY %s", destroy_session_target)
-		reply, ok := control_send_command_auto(cfg.runtime_dir, explicit_runtime_dir, cmd)
-		if !ok {
-			fmt.eprintf("[ordpd] could not connect to control socket in %s (is ordpd running?)\n", cfg.runtime_dir)
-			os.exit(1)
+	} else {
+		if list_sessions_mode {
+			reply, ok := control_send_command_auto(cfg.runtime_dir, explicit_runtime_dir, "LIST")
+			if !ok {
+				fmt.eprintf("[ordpd] could not connect to control socket in %s (is ordpd running?)\n", cfg.runtime_dir)
+				os.exit(1)
+			}
+			defer delete(reply)
+			fmt.print(reply)
+			return
 		}
-		defer delete(reply)
-		fmt.print(reply)
-		return
+		if len(destroy_session_target) > 0 {
+			cmd := fmt.tprintf("DESTROY %s", destroy_session_target)
+			reply, ok := control_send_command_auto(cfg.runtime_dir, explicit_runtime_dir, cmd)
+			if !ok {
+				fmt.eprintf("[ordpd] could not connect to control socket in %s (is ordpd running?)\n", cfg.runtime_dir)
+				os.exit(1)
+			}
+			defer delete(reply)
+			fmt.print(reply)
+			return
+		}
 	}
 
 	if set_pw_mode {
@@ -417,30 +460,94 @@ main :: proc() {
 		fmt.printf("[ordpd] no NTLM DB at %s (CredSSP disabled until populated; TLS+PAM active)\n", cfg.ntlm_db_path)
 	}
 
-	srv_tls, tls_err := tls.server_tls_init(cfg.cert_path, cfg.key_path, "ordpd", cfg.verbose)
+	srv_tls, tls_err := tls.server_tls_init(cfg.cert_path, cfg.key_path, "ordpd", cfg.verbose, cfg.cert_type)
 	if tls_err != .None {
 		fmt.eprintf("[ordpd] TLS initialization failed (%v)\n", tls_err)
 		os.exit(1)
 	}
 	defer tls.server_tls_destroy(&srv_tls)
 
-	fmt.printf("[ordpd] cert SHA-256: ")
+	fmt.printf("[ordpd] cert (%s) SHA-256: ", srv_tls.cert_key_type if len(srv_tls.cert_key_type) > 0 else "unknown")
 	for i in 0 ..< 8 {
 		fmt.printf("%02x", srv_tls.cert_sha256[i])
 	}
 	fmt.println("...")
 
-	session_mgr := session_mgr_init(cfg.runtime_dir, cfg.backend, cfg.session_cmd, cfg.verbose, allow_root_login)
-	defer session_mgr_destroy(&session_mgr)
+	if proxy_mode {
+		ln, bind_err := tls.listener_bind(cfg.listen_addr, cfg.listen_port)
+		if bind_err != .None {
+			fmt.eprintf("[ordpd] failed to bind %s:%d (%v)\n", cfg.listen_addr, cfg.listen_port, bind_err)
+			os.exit(1)
+		}
+		defer tls.listener_close(&ln)
 
-	ctrl: Control_Server
-	ctrl.fd = -1
-	ctrl_started := control_server_start(&ctrl, &session_mgr)
-	defer if ctrl_started {
-		control_server_stop(&ctrl)
+		fmt.printf("[ordpd] PQ-TLS proxy listening on %s:%d -> %s:%d\n",
+			cfg.listen_addr, ln.port, proxy_target_host, proxy_target_port)
+
+		Unix_Proxy_Args :: struct {
+			tr:          tls.Transport,
+			peer_ip:     string,
+			target_host: string,
+			target_port: u16,
+			srv_tls:     ^tls.Server_TLS,
+			verbose:     bool,
+		}
+		for !sync.atomic_load(&g_shutdown) {
+			if !tls.listener_poll_accept(&ln, 200) {
+				continue
+			}
+			tr, peer_ip, aerr := tls.listener_accept(&ln, cfg.verbose)
+			if aerr != .None {
+				continue
+			}
+			if cfg.once {
+				handle_proxy_connection(tr, peer_ip, proxy_target_host, proxy_target_port, &srv_tls, &g_shutdown, cfg.verbose)
+				break
+			}
+			pargs := new(Unix_Proxy_Args)
+			pargs.tr = tr
+			pargs.peer_ip = strings.clone(peer_ip)
+			pargs.target_host = proxy_target_host
+			pargs.target_port = proxy_target_port
+			pargs.srv_tls = &srv_tls
+			pargs.verbose = cfg.verbose
+			th := thread.create(proc(t: ^thread.Thread) {
+				a := cast(^Unix_Proxy_Args)t.data
+				defer {
+					delete(a.peer_ip)
+					free(a)
+				}
+				handle_proxy_connection(a.tr, a.peer_ip, a.target_host, a.target_port, a.srv_tls, &g_shutdown, a.verbose)
+			})
+			if th != nil {
+				th.data = pargs
+				th.init_context = context
+				thread.start(th)
+			} else {
+				tls.transport_close(&pargs.tr)
+				delete(pargs.peer_ip)
+				free(pargs)
+			}
+		}
+		fmt.println("[ordpd] shutting down cleanly...")
+		return
 	}
-	if ctrl_started && cfg.verbose {
-		fmt.printf("[ordpd] control socket ready at %s\n", ctrl.sock_path)
+
+	session_mgr_ptr: ^Session_Manager_Arg = nil
+	when ODIN_OS != .Darwin {
+		session_mgr := session_mgr_init(cfg.runtime_dir, cfg.backend, cfg.session_cmd, cfg.verbose, allow_root_login)
+		defer session_mgr_destroy(&session_mgr)
+		session_mgr_ptr = &session_mgr
+
+		ctrl: Control_Server
+		ctrl.fd = -1
+		ctrl_started := control_server_start(&ctrl, &session_mgr)
+		defer if ctrl_started {
+			control_server_stop(&ctrl)
+		}
+		if ctrl_started && cfg.verbose {
+			fmt.printf("[ordpd] control socket ready at %s\n", ctrl.sock_path)
+		}
 	}
 
 	ln, bind_err := tls.listener_bind(cfg.listen_addr, cfg.listen_port)
@@ -450,13 +557,16 @@ main :: proc() {
 	}
 	defer tls.listener_close(&ln)
 
-	fmt.printf("[ordpd] listening on %s:%d (auth=%v, pam=%v, backend=%v, encoder=%v)\n",
-		cfg.listen_addr, ln.port, cfg.auth_mode, cfg.use_pam, cfg.backend, cfg.encoder_mode)
+	when ODIN_OS == .Darwin {
+		fmt.printf("[ordpd] listening on %s:%d (macOS single-user, auth=%v, pam=%v, backend=%v, encoder=%v)\n",
+			cfg.listen_addr, ln.port, cfg.auth_mode, cfg.use_pam, cfg.backend, cfg.encoder_mode)
+	} else {
+		fmt.printf("[ordpd] listening on %s:%d (auth=%v, pam=%v, backend=%v, encoder=%v)\n",
+			cfg.listen_addr, ln.port, cfg.auth_mode, cfg.use_pam, cfg.backend, cfg.encoder_mode)
+	}
 
 	for !sync.atomic_load(&g_shutdown) {
-		pfd := posix.pollfd{fd = ln.fd, events = {.IN}}
-		pr := posix.poll(&pfd, 1, 200)
-		if pr <= 0 {
+		if !tls.listener_poll_accept(&ln, 200) {
 			continue
 		}
 		tr, peer_ip, aerr := tls.listener_accept(&ln, cfg.verbose)
@@ -464,7 +574,7 @@ main :: proc() {
 			continue
 		}
 		if cfg.once {
-			handle_client_connection(tr, peer_ip, &cfg, &srv_tls, &ntlm_store, &session_mgr)
+			handle_client_connection(tr, peer_ip, &cfg, &srv_tls, &ntlm_store, session_mgr_ptr)
 			break
 		}
 		targs := new(Client_Thread_Args)
@@ -473,7 +583,7 @@ main :: proc() {
 		targs.cfg = &cfg
 		targs.srv_tls = &srv_tls
 		targs.ntlm_store = &ntlm_store
-		targs.session_mgr = &session_mgr
+		targs.session_mgr = session_mgr_ptr
 		th := thread.create(client_thread_proc)
 		if th != nil {
 			th.data = targs

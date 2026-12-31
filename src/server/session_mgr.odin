@@ -1,3 +1,4 @@
+#+build linux, freebsd
 package server
 
 import "core:c"
@@ -16,13 +17,6 @@ import "../wire"
 // Launches rootless Xorg (xf86-video-dummy) or Xvfb via `-displayfd`, manages private 0600
 // MIT-MAGIC-COOKIE-1 `.Xauthority` files, spawns desktop/WM sessions, persists across RDP
 // disconnects, auto-reaps on WM logout, and tears down cleanly via control socket commands.
-
-Backend_Kind :: enum {
-	Auto,
-	Xorg,
-	Xvfb,
-	Test,
-}
 
 Managed_Session :: struct {
 	id:              u32,

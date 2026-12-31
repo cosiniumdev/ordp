@@ -1,9 +1,11 @@
+#+build !windows
 package server
 
 import "base:intrinsics"
 import "core:encoding/endian"
 import "core:fmt"
 import "core:mem"
+import "core:os"
 import "core:simd"
 import "core:slice"
 import "core:strings"
@@ -44,6 +46,7 @@ Server_Config :: struct {
 	listen_port:  u16,
 	cert_path:    string,
 	key_path:     string,
+	cert_type:    string,
 	ntlm_db_path: string,
 	pam_service:  string,
 	use_pam:      bool,
@@ -61,17 +64,18 @@ Server_Config :: struct {
 	verbose:      bool,
 }
 
+when ODIN_OS == .Darwin {
+	Session_Manager_Arg :: struct {}
+} else {
+	Session_Manager_Arg :: Session_Manager
+}
+
 Session :: struct {
 	cfg:                ^Server_Config,
 	srv_tls:            ^tls.Server_TLS,
 	ntlm_store:         ^auth.NTLM_User_Store,
-	session_mgr:        ^Session_Manager,
-	managed:            ^Managed_Session,
+	session_mgr:        ^Session_Manager_Arg,
 	attach_gen:         u64,
-	x11:                X11_Backend,
-	use_x11:            bool,
-	x11_dirty:          bool,
-	xclip:              X11_Clipboard,
 	avc420_enabled:     bool,
 	h264:               H264_Encoder,
 	annexb_buf:         [dynamic]u8,
@@ -94,7 +98,6 @@ Session :: struct {
 	rdpsnd_srv:         rdpsnd.Server,
 	rdpsnd_use_dvc:     bool,
 	audio_backend_ok:   bool,
-	audio_cap:          Audio_Capture,
 	egfx_open:          bool,
 	egfx_ready:         bool,
 	disp_open:          bool,
@@ -111,6 +114,25 @@ Session :: struct {
 	full_redraw:        bool,
 	rx_buf:             [dynamic]u8,
 	running:            bool,
+	// Platform-specific desktop backend state
+	using plat:         Session_Platform,
+	use_mac:            bool,
+	mac_dirty:          bool,
+	use_x11:            bool,
+	x11_dirty:          bool,
+}
+
+when ODIN_OS == .Darwin {
+	Session_Platform :: struct {
+		mac: MacOS_Backend,
+	}
+} else {
+	Session_Platform :: struct {
+		managed:   ^Managed_Session,
+		x11:       X11_Backend,
+		xclip:     X11_Clipboard,
+		audio_cap: Audio_Capture,
+	}
 }
 
 // ============================================================================
@@ -310,12 +332,14 @@ handle_rdpsnd_client_pdu :: proc(s: ^Session, payload: []u8) -> tls.Error {
 			return werr
 		}
 	}
-	if ev.ready_changed && s.audio_backend_ok && !s.audio_cap.active && !s.audio_cap.failed {
-		fmt_sel := s.rdpsnd_srv.selected_format
-		if !audio_capture_start(&s.audio_cap, fmt_sel.samples_per_sec, fmt_sel.channels, s.cfg.audio_device, s.cfg.verbose) {
-			s.audio_backend_ok = false
-			s.audio_cap.failed = true
-			_ = send_rdpsnd_pdu(s, rdpsnd.encode_server_close(context.temp_allocator))
+	when ODIN_OS != .Darwin {
+		if ev.ready_changed && s.audio_backend_ok && !s.audio_cap.active && !s.audio_cap.failed {
+			fmt_sel := s.rdpsnd_srv.selected_format
+			if !audio_capture_start(&s.audio_cap, fmt_sel.samples_per_sec, fmt_sel.channels, s.cfg.audio_device, s.cfg.verbose) {
+				s.audio_backend_ok = false
+				s.audio_cap.failed = true
+				_ = send_rdpsnd_pdu(s, rdpsnd.encode_server_close(context.temp_allocator))
+			}
 		}
 	}
 	return .None
@@ -340,11 +364,20 @@ handle_cliprdr_svc :: proc(s: ^Session, raw_svc: []u8) -> tls.Error {
 		}
 	}
 	if res.has_remote_text {
-		if s.use_x11 && s.xclip.active {
-			x11_clipboard_set_text(&s.xclip, res.remote_text)
-		}
-		if s.cfg.verbose {
-			fmt.printf("[ordpd] clipboard client -> X11 (%d bytes)\n", len(res.remote_text))
+		when ODIN_OS == .Darwin {
+			if s.use_mac {
+				macos_clipboard_set_text(&s.mac, res.remote_text)
+			}
+			if s.cfg.verbose {
+				fmt.printf("[ordpd] clipboard client -> macOS (%d bytes)\n", len(res.remote_text))
+			}
+		} else {
+			if s.use_x11 && s.xclip.active {
+				x11_clipboard_set_text(&s.xclip, res.remote_text)
+			}
+			if s.cfg.verbose {
+				fmt.printf("[ordpd] clipboard client -> X11 (%d bytes)\n", len(res.remote_text))
+			}
 		}
 	}
 	return .None
@@ -511,19 +544,35 @@ send_dirty_frame :: proc(s: ^Session, tick_ms: u64) -> tls.Error {
 	}
 
 	cur_fb: []u8
-	if s.use_x11 {
-		if !s.full_redraw && !s.x11_dirty {
-			return .None
+	when ODIN_OS == .Darwin {
+		if s.use_mac {
+			if !s.full_redraw && !s.mac_dirty {
+				return .None
+			}
+			if !macos_capture_copy(&s.mac, s.fb, s.width, s.height) {
+				return .None
+			}
+			cur_fb = s.fb
+			s.mac_dirty = false
+		} else {
+			render_test_pattern(s, tick_ms)
+			cur_fb = s.fb
 		}
-		view, ok := x11_capture_view(&s.x11, s.fb, s.width, s.height)
-		if !ok {
-			return .None
-		}
-		cur_fb = view
-		s.x11_dirty = false
 	} else {
-		render_test_pattern(s, tick_ms)
-		cur_fb = s.fb
+		if s.use_x11 {
+			if !s.full_redraw && !s.x11_dirty {
+				return .None
+			}
+			view, ok := x11_capture_view(&s.x11, s.fb, s.width, s.height)
+			if !ok {
+				return .None
+			}
+			cur_fb = view
+			s.x11_dirty = false
+		} else {
+			render_test_pattern(s, tick_ms)
+			cur_fb = s.fb
+		}
 	}
 
 	dirty := make([dynamic]egfx.Rect16, 0, 64, context.temp_allocator)
@@ -767,33 +816,46 @@ handle_drdynvc_payload :: proc(s: ^Session, raw_svc: []u8) -> tls.Error {
 		} else if ev.channel_id == DISP_DVC_ID {
 			if layout, ok := dvc.decode_display_monitor_layout(ev.data); ok {
 				if int(layout.width) != s.width || int(layout.height) != s.height {
-					if s.use_x11 {
-						if x11_resize(&s.x11, int(layout.width), int(layout.height)) {
-							if s.managed != nil {
-								s.managed.width = s.x11.width
-								s.managed.height = s.x11.height
-							}
-							session_alloc_framebuffer(s, s.x11.width, s.x11.height)
+					when ODIN_OS == .Darwin {
+						if !s.use_mac {
+							session_alloc_framebuffer(s, int(layout.width), int(layout.height))
 							if s.avc420_enabled {
 								crf := s.cfg.crf if s.cfg.crf > 0 else 24
 								s.avc420_enabled = h264_encoder_init(&s.h264, s.width, s.height, s.cfg.encoder_mode, crf, s.cfg.verbose, s.cfg.vaapi_device)
 							}
-							s.x11_dirty = true
 							if s.egfx_ready {
 								return send_egfx_surface_setup(s, delete_existing = true)
 							}
 						}
 					} else {
-						if s.cfg.verbose {
-							fmt.printf("[ordpd] DisplayControl resize -> %dx%d (scale=%d%%)\n", layout.width, layout.height, layout.desktop_scale)
-						}
-						session_alloc_framebuffer(s, int(layout.width), int(layout.height))
-						if s.avc420_enabled {
-							crf := s.cfg.crf if s.cfg.crf > 0 else 24
-							s.avc420_enabled = h264_encoder_init(&s.h264, s.width, s.height, s.cfg.encoder_mode, crf, s.cfg.verbose, s.cfg.vaapi_device)
-						}
-						if s.egfx_ready {
-							return send_egfx_surface_setup(s, delete_existing = true)
+						if s.use_x11 {
+							if x11_resize(&s.x11, int(layout.width), int(layout.height)) {
+								if s.managed != nil {
+									s.managed.width = s.x11.width
+									s.managed.height = s.x11.height
+								}
+								session_alloc_framebuffer(s, s.x11.width, s.x11.height)
+								if s.avc420_enabled {
+									crf := s.cfg.crf if s.cfg.crf > 0 else 24
+									s.avc420_enabled = h264_encoder_init(&s.h264, s.width, s.height, s.cfg.encoder_mode, crf, s.cfg.verbose, s.cfg.vaapi_device)
+								}
+								s.x11_dirty = true
+								if s.egfx_ready {
+									return send_egfx_surface_setup(s, delete_existing = true)
+								}
+							}
+						} else {
+							if s.cfg.verbose {
+								fmt.printf("[ordpd] DisplayControl resize -> %dx%d (scale=%d%%)\n", layout.width, layout.height, layout.desktop_scale)
+							}
+							session_alloc_framebuffer(s, int(layout.width), int(layout.height))
+							if s.avc420_enabled {
+								crf := s.cfg.crf if s.cfg.crf > 0 else 24
+								s.avc420_enabled = h264_encoder_init(&s.h264, s.width, s.height, s.cfg.encoder_mode, crf, s.cfg.verbose, s.cfg.vaapi_device)
+							}
+							if s.egfx_ready {
+								return send_egfx_surface_setup(s, delete_existing = true)
+							}
 						}
 					}
 				}
@@ -848,7 +910,7 @@ handle_client_connection :: proc(
 	cfg: ^Server_Config,
 	srv_tls: ^tls.Server_TLS,
 	ntlm_store: ^auth.NTLM_User_Store,
-	session_mgr: ^Session_Manager = nil,
+	session_mgr: ^Session_Manager_Arg = nil,
 ) {
 	s := Session {
 		cfg           = cfg,
@@ -865,20 +927,30 @@ handle_client_connection :: proc(
 		clip_srv      = cliprdr.server_init(),
 		rdpsnd_svc    = dvc.svc_reassembler_init(),
 		rdpsnd_srv    = rdpsnd.server_init(),
-		audio_cap     = Audio_Capture{fd = -1},
 		rx_buf        = make([dynamic]u8, 0, 8192),
 		running       = true,
 	}
+	when ODIN_OS != .Darwin {
+		s.audio_cap = Audio_Capture{fd = -1}
+	}
 	defer {
-		audio_capture_stop(&s.audio_cap)
-		h264_encoder_destroy(&s.h264)
-		delete(s.annexb_buf)
-		x11_clipboard_destroy(&s.xclip)
-		if s.use_x11 {
-			x11_backend_close(&s.x11)
-		}
-		if s.managed != nil && s.session_mgr != nil {
-			session_mgr_detach(s.session_mgr, s.managed, s.attach_gen)
+		when ODIN_OS == .Darwin {
+			h264_encoder_destroy(&s.h264)
+			delete(s.annexb_buf)
+			if s.use_mac {
+				macos_backend_close(&s.mac)
+			}
+		} else {
+			audio_capture_stop(&s.audio_cap)
+			h264_encoder_destroy(&s.h264)
+			delete(s.annexb_buf)
+			x11_clipboard_destroy(&s.xclip)
+			if s.use_x11 {
+				x11_backend_close(&s.x11)
+			}
+			if s.managed != nil && s.session_mgr != nil {
+				session_mgr_detach(s.session_mgr, s.managed, s.attach_gen)
+			}
 		}
 		tls.transport_close(&s.tr)
 		dvc.server_manager_destroy(&s.dvc_mgr)
@@ -942,7 +1014,9 @@ handle_client_connection :: proc(
 		return
 	}
 	if cfg.verbose {
-		fmt.printf("[ordpd] %s: TLS established (%s / %s)\n", peer_ip, s.tr.tls_version, s.tr.tls_cipher)
+		grp := s.tr.tls_group if len(s.tr.tls_group) > 0 else "-"
+		ckt := s.tr.cert_key_type if len(s.tr.cert_key_type) > 0 else "-"
+		fmt.printf("[ordpd] %s: TLS established (%s / %s / group=%s / cert=%s)\n", s.peer_ip, s.tr.tls_version, s.tr.tls_cipher, grp, ckt)
 	}
 
 	// 3. Optional CredSSP/NLA Authentication
@@ -1080,38 +1154,65 @@ handle_client_connection :: proc(
 		}
 	}
 
-	// 5b. Acquire or attach to persistent headless X11 session (unless running in test-pattern mode)
-	if cfg.backend != .Test && session_mgr != nil {
-		user_key := s.username if len(s.username) > 0 else "anonymous"
-		ms, gen, acq_ok := session_mgr_acquire(session_mgr, user_key, s.width, s.height)
-		if acq_ok {
-			xb, xok := x11_backend_open(ms.display_str, ms.xauth_path, cfg.verbose, ms.owner_uid, ms.owner_gid)
-			if xok {
-				s.managed = ms
-				s.attach_gen = gen
-				s.x11 = xb
-				s.use_x11 = true
-				s.x11_dirty = true
-				// If reattaching with a new client resolution, try XRandR resize; otherwise match live X11 screen.
-				if xb.width != s.width || xb.height != s.height {
-					_ = x11_resize(&s.x11, s.width, s.height)
+	// 5b. Acquire or attach to desktop backend (macOS single-user ScreenCaptureKit or Linux/FreeBSD headless X11)
+	when ODIN_OS == .Darwin {
+		if cfg.backend != .Test {
+			// Single-user macOS guard: when running unprivileged, allow only the current logged-in user.
+			if posix.getuid() != 0 {
+				cur_user := os.get_env("USER", context.temp_allocator)
+				if len(cur_user) > 0 && len(s.username) > 0 && !strings.equal_fold(cur_user, s.username) {
+					fmt.eprintf("[ordpd] %s: rejected user '%s' (macOS single-user mode only allows current user '%s')\n",
+						s.peer_ip, s.username, cur_user)
+					disc := pdu.encode_mcs_disconnect_provider(context.temp_allocator)
+					_ = tls.transport_write_all(&s.tr, disc)
+					return
 				}
-				ms.width = s.x11.width
-				ms.height = s.x11.height
-				session_alloc_framebuffer(&s, s.x11.width, s.x11.height)
-				if !cfg.no_clipboard && s.cliprdr_channel_id != 0 {
-					_ = x11_clipboard_init(&s.xclip, &s.x11, cfg.verbose)
-				}
-			} else {
-				fmt.eprintf("[ordpd] %s: failed to open X11 display %s\n", s.peer_ip, ms.display_str)
-				session_mgr_detach(session_mgr, ms, gen)
-				return
 			}
-		} else if cfg.backend == .Xorg || cfg.backend == .Xvfb {
-			fmt.eprintf("[ordpd] %s: failed to start headless %v session\n", s.peer_ip, cfg.backend)
-			return
-		} else {
-			fmt.eprintf("[ordpd] %s: no Xorg/Xvfb available; falling back to test-pattern backend\n", s.peer_ip)
+			if macos_backend_open(&s.mac, s.width, s.height, cfg.verbose) {
+				s.use_mac = true
+				s.mac_dirty = true
+				s.attach_gen = s.mac.attach_gen
+				session_alloc_framebuffer(&s, s.mac.width, s.mac.height)
+			} else if cfg.backend == .MacOS {
+				fmt.eprintf("[ordpd] %s: failed to open macOS ScreenCaptureKit desktop backend\n", s.peer_ip)
+				return
+			} else {
+				fmt.eprintf("[ordpd] %s: ScreenCaptureKit unavailable; falling back to test-pattern backend\n", s.peer_ip)
+			}
+		}
+	} else {
+		if cfg.backend != .Test && session_mgr != nil {
+			user_key := s.username if len(s.username) > 0 else "anonymous"
+			ms, gen, acq_ok := session_mgr_acquire(session_mgr, user_key, s.width, s.height)
+			if acq_ok {
+				xb, xok := x11_backend_open(ms.display_str, ms.xauth_path, cfg.verbose, ms.owner_uid, ms.owner_gid)
+				if xok {
+					s.managed = ms
+					s.attach_gen = gen
+					s.x11 = xb
+					s.use_x11 = true
+					s.x11_dirty = true
+					// If reattaching with a new client resolution, try XRandR resize; otherwise match live X11 screen.
+					if xb.width != s.width || xb.height != s.height {
+						_ = x11_resize(&s.x11, s.width, s.height)
+					}
+					ms.width = s.x11.width
+					ms.height = s.x11.height
+					session_alloc_framebuffer(&s, s.x11.width, s.x11.height)
+					if !cfg.no_clipboard && s.cliprdr_channel_id != 0 {
+						_ = x11_clipboard_init(&s.xclip, &s.x11, cfg.verbose)
+					}
+				} else {
+					fmt.eprintf("[ordpd] %s: failed to open X11 display %s\n", s.peer_ip, ms.display_str)
+					session_mgr_detach(session_mgr, ms, gen)
+					return
+				}
+			} else if cfg.backend == .Xorg || cfg.backend == .Xvfb {
+				fmt.eprintf("[ordpd] %s: failed to start headless %v session\n", s.peer_ip, cfg.backend)
+				return
+			} else {
+				fmt.eprintf("[ordpd] %s: no Xorg/Xvfb available; falling back to test-pattern backend\n", s.peer_ip)
+			}
 		}
 	}
 
@@ -1184,8 +1285,10 @@ handle_client_connection :: proc(
 	}
 
 	// Probe host sound backend once before advertising RDPSND (fail-soft: never hangs or spams).
-	if !cfg.no_audio && !s.client_no_audio && (s.drdynvc_channel_id != 0 || s.rdpsnd_channel_id != 0) {
-		_, s.audio_backend_ok = audio_probe_monitor_source(cfg.audio_device, cfg.verbose, context.temp_allocator)
+	when ODIN_OS != .Darwin {
+		if !cfg.no_audio && !s.client_no_audio && (s.drdynvc_channel_id != 0 || s.rdpsnd_channel_id != 0) {
+			_, s.audio_backend_ok = audio_probe_monitor_source(cfg.audio_device, cfg.verbose, context.temp_allocator)
+		}
 	}
 
 	// Kick off DRDYNVC capabilities negotiation -> opens EGFX, DisplayControl, and optional AUDIO_PLAYBACK_DVC
@@ -1224,43 +1327,78 @@ handle_client_connection :: proc(
 		free_all(context.temp_allocator)
 
 		// Detect WM logout, `--destroy-session`, or another client reattaching to this session.
-		if s.managed != nil && !session_mgr_is_attached_and_alive(s.session_mgr, s.managed, s.attach_gen) {
-			disc := pdu.encode_mcs_disconnect_provider(context.temp_allocator)
-			_ = tls.transport_write_all(&s.tr, disc)
-			s.running = false
-			break
+		when ODIN_OS == .Darwin {
+			if s.use_mac && !macos_desktop_is_owner(s.attach_gen) {
+				disc := pdu.encode_mcs_disconnect_provider(context.temp_allocator)
+				_ = tls.transport_write_all(&s.tr, disc)
+				s.running = false
+				break
+			}
+		} else {
+			if s.managed != nil && !session_mgr_is_attached_and_alive(s.session_mgr, s.managed, s.attach_gen) {
+				disc := pdu.encode_mcs_disconnect_provider(context.temp_allocator)
+				_ = tls.transport_write_all(&s.tr, disc)
+				s.running = false
+				break
+			}
 		}
 
-		// Poll client TLS socket, X11 event socket (XDamage + Clipboard), and audio capture pipe together.
+		// Poll client TLS socket, desktop wake/event FD, and audio capture pipe together.
 		if !tls.transport_has_buffered_data(&s.tr) {
 			pfds: [3]posix.pollfd
 			pfds[0] = posix.pollfd{fd = posix.FD(s.tr.sock), events = {.IN}}
 			nfds := posix.nfds_t(1)
-			if s.use_x11 && s.x11.conn_fd >= 0 {
-				pfds[nfds] = posix.pollfd{fd = s.x11.conn_fd, events = {.IN}}
-				nfds += 1
-			}
-			if s.audio_cap.active && s.audio_cap.fd >= 0 {
-				pfds[nfds] = posix.pollfd{fd = s.audio_cap.fd, events = {.IN}}
-				nfds += 1
+			when ODIN_OS == .Darwin {
+				if s.use_mac && s.mac.wake_fds[0] >= 0 {
+					pfds[nfds] = posix.pollfd{fd = s.mac.wake_fds[0], events = {.IN}}
+					nfds += 1
+				}
+			} else {
+				if s.use_x11 && s.x11.conn_fd >= 0 {
+					pfds[nfds] = posix.pollfd{fd = s.x11.conn_fd, events = {.IN}}
+					nfds += 1
+				}
+				if s.audio_cap.active && s.audio_cap.fd >= 0 {
+					pfds[nfds] = posix.pollfd{fd = s.audio_cap.fd, events = {.IN}}
+					nfds += 1
+				}
 			}
 			_ = posix.poll(&pfds[0], nfds, 16)
 		}
 
-		// Drain X11 events (XDamage + bidirectional CLIPBOARD selections)
-		if s.use_x11 {
-			dmg, new_x11_text, has_new_text := x11_poll_events(&s.x11, &s.xclip, context.temp_allocator)
-			if dmg {
-				s.x11_dirty = true
-			}
-			if has_new_text && !cfg.no_clipboard && s.cliprdr_channel_id != 0 {
-				fl := cliprdr.server_announce_local_text(&s.clip_srv, new_x11_text, context.temp_allocator)
-				if werr := send_svc_payload(&s, s.cliprdr_channel_id, fl, dvc.CHANNEL_FLAG_SHOW_PROTOCOL); werr != .None {
-					s.running = false
-					break
+		// Drain desktop events (ScreenCaptureKit + NSPasteboard on macOS, XDamage + X11 Clipboard on Linux/FreeBSD)
+		when ODIN_OS == .Darwin {
+			if s.use_mac {
+				dmg, new_mac_text, has_new_text := macos_poll_events(&s.mac, context.temp_allocator)
+				if dmg {
+					s.mac_dirty = true
 				}
-				if cfg.verbose {
-					fmt.printf("[ordpd] clipboard X11 -> client (%d bytes)\n", len(new_x11_text))
+				if has_new_text && !cfg.no_clipboard && s.cliprdr_channel_id != 0 {
+					fl := cliprdr.server_announce_local_text(&s.clip_srv, new_mac_text, context.temp_allocator)
+					if werr := send_svc_payload(&s, s.cliprdr_channel_id, fl, dvc.CHANNEL_FLAG_SHOW_PROTOCOL); werr != .None {
+						s.running = false
+						break
+					}
+					if cfg.verbose {
+						fmt.printf("[ordpd] clipboard macOS -> client (%d bytes)\n", len(new_mac_text))
+					}
+				}
+			}
+		} else {
+			if s.use_x11 {
+				dmg, new_x11_text, has_new_text := x11_poll_events(&s.x11, &s.xclip, context.temp_allocator)
+				if dmg {
+					s.x11_dirty = true
+				}
+				if has_new_text && !cfg.no_clipboard && s.cliprdr_channel_id != 0 {
+					fl := cliprdr.server_announce_local_text(&s.clip_srv, new_x11_text, context.temp_allocator)
+					if werr := send_svc_payload(&s, s.cliprdr_channel_id, fl, dvc.CHANNEL_FLAG_SHOW_PROTOCOL); werr != .None {
+						s.running = false
+						break
+					}
+					if cfg.verbose {
+						fmt.printf("[ordpd] clipboard X11 -> client (%d bytes)\n", len(new_x11_text))
+					}
 				}
 			}
 		}
@@ -1297,40 +1435,81 @@ handle_client_connection :: proc(
 					for ev in events {
 						switch ev.kind {
 						case .Mouse:
-							if s.use_x11 {
-								x11_inject_mouse(&s.x11, ev.ptr_flags, ev.x, ev.y, false)
+							when ODIN_OS == .Darwin {
+								if s.use_mac {
+									macos_inject_mouse(&s.mac, ev.ptr_flags, ev.x, ev.y, false)
+								} else {
+									s.cursor_x = clamp(int(ev.x), 0, max(s.width - 1, 0))
+									s.cursor_y = clamp(int(ev.y), 0, max(s.height - 1, 0))
+									if (ev.ptr_flags & pdu.PTRFLAGS_DOWN) != 0 {
+										s.cursor_buttons |= ev.ptr_flags & 0x7000
+									} else if (ev.ptr_flags & 0x7000) != 0 {
+										s.cursor_buttons &= ~(ev.ptr_flags & 0x7000)
+									}
+								}
 							} else {
-								s.cursor_x = clamp(int(ev.x), 0, max(s.width - 1, 0))
-								s.cursor_y = clamp(int(ev.y), 0, max(s.height - 1, 0))
-								if (ev.ptr_flags & pdu.PTRFLAGS_DOWN) != 0 {
-									s.cursor_buttons |= ev.ptr_flags & 0x7000
-								} else if (ev.ptr_flags & 0x7000) != 0 {
-									s.cursor_buttons &= ~(ev.ptr_flags & 0x7000)
+								if s.use_x11 {
+									x11_inject_mouse(&s.x11, ev.ptr_flags, ev.x, ev.y, false)
+								} else {
+									s.cursor_x = clamp(int(ev.x), 0, max(s.width - 1, 0))
+									s.cursor_y = clamp(int(ev.y), 0, max(s.height - 1, 0))
+									if (ev.ptr_flags & pdu.PTRFLAGS_DOWN) != 0 {
+										s.cursor_buttons |= ev.ptr_flags & 0x7000
+									} else if (ev.ptr_flags & 0x7000) != 0 {
+										s.cursor_buttons &= ~(ev.ptr_flags & 0x7000)
+									}
 								}
 							}
 						case .Mouse_Ex:
-							if s.use_x11 {
-								x11_inject_mouse(&s.x11, ev.ptr_flags, ev.x, ev.y, true)
+							when ODIN_OS == .Darwin {
+								if s.use_mac {
+									macos_inject_mouse(&s.mac, ev.ptr_flags, ev.x, ev.y, true)
+								} else {
+									s.cursor_x = clamp(int(ev.x), 0, max(s.width - 1, 0))
+									s.cursor_y = clamp(int(ev.y), 0, max(s.height - 1, 0))
+								}
 							} else {
-								s.cursor_x = clamp(int(ev.x), 0, max(s.width - 1, 0))
-								s.cursor_y = clamp(int(ev.y), 0, max(s.height - 1, 0))
+								if s.use_x11 {
+									x11_inject_mouse(&s.x11, ev.ptr_flags, ev.x, ev.y, true)
+								} else {
+									s.cursor_x = clamp(int(ev.x), 0, max(s.width - 1, 0))
+									s.cursor_y = clamp(int(ev.y), 0, max(s.height - 1, 0))
+								}
 							}
 						case .Scancode:
-							if s.use_x11 {
-								x11_inject_key(&s.x11, ev.scancode, ev.extended, ev.release)
-							} else if !ev.release {
-								s.last_scancode = ev.scancode
-								s.last_key_time = time.now()
+							when ODIN_OS == .Darwin {
+								if s.use_mac {
+									macos_inject_key(&s.mac, ev.scancode, ev.extended, ev.release)
+								} else if !ev.release {
+									s.last_scancode = ev.scancode
+									s.last_key_time = time.now()
+								}
+							} else {
+								if s.use_x11 {
+									x11_inject_key(&s.x11, ev.scancode, ev.extended, ev.release)
+								} else if !ev.release {
+									s.last_scancode = ev.scancode
+									s.last_key_time = time.now()
+								}
 							}
 							if cfg.verbose {
 								fmt.printf("[ordpd] key scancode=0x%02x ext=%v release=%v\n", ev.scancode, ev.extended, ev.release)
 							}
 						case .Unicode:
-							if s.use_x11 {
-								x11_inject_unicode(&s.x11, ev.unicode, ev.release)
-							} else if !ev.release {
-								s.last_scancode = u8(ev.unicode & 0xFF)
-								s.last_key_time = time.now()
+							when ODIN_OS == .Darwin {
+								if s.use_mac {
+									macos_inject_unicode(&s.mac, ev.unicode, ev.release)
+								} else if !ev.release {
+									s.last_scancode = u8(ev.unicode & 0xFF)
+									s.last_key_time = time.now()
+								}
+							} else {
+								if s.use_x11 {
+									x11_inject_unicode(&s.x11, ev.unicode, ev.release)
+								} else if !ev.release {
+									s.last_scancode = u8(ev.unicode & 0xFF)
+									s.last_key_time = time.now()
+								}
 							}
 						case .Sync:
 						}
@@ -1386,26 +1565,28 @@ handle_client_connection :: proc(
 		}
 
 		// Stream captured audio chunks when RDPSND is active (fail-soft with silence suppression)
-		if s.running && s.audio_cap.active && s.rdpsnd_srv.state == .Ready {
-			for _ in 0 ..< 4 {
-				has_pcm, just_failed := audio_capture_pop_chunk(&s.audio_cap, &pcm_chunk)
-				if just_failed {
-					_ = send_rdpsnd_pdu(&s, rdpsnd.encode_server_close(context.temp_allocator))
-					break
-				}
-				if !has_pcm {
-					break
-				}
-				ts_ms := u32(time.duration_milliseconds(time.diff(start_time, time.now())))
-				apdus := rdpsnd.server_encode_audio_chunk(&s.rdpsnd_srv, pcm_chunk[:], ts_ms, context.temp_allocator)
-				for ap in apdus {
-					if werr := send_rdpsnd_pdu(&s, ap); werr != .None {
-						s.running = false
+		when ODIN_OS != .Darwin {
+			if s.running && s.audio_cap.active && s.rdpsnd_srv.state == .Ready {
+				for _ in 0 ..< 4 {
+					has_pcm, just_failed := audio_capture_pop_chunk(&s.audio_cap, &pcm_chunk)
+					if just_failed {
+						_ = send_rdpsnd_pdu(&s, rdpsnd.encode_server_close(context.temp_allocator))
 						break
 					}
-				}
-				if !s.running {
-					break
+					if !has_pcm {
+						break
+					}
+					ts_ms := u32(time.duration_milliseconds(time.diff(start_time, time.now())))
+					apdus := rdpsnd.server_encode_audio_chunk(&s.rdpsnd_srv, pcm_chunk[:], ts_ms, context.temp_allocator)
+					for ap in apdus {
+						if werr := send_rdpsnd_pdu(&s, ap); werr != .None {
+							s.running = false
+							break
+						}
+					}
+					if !s.running {
+						break
+					}
 				}
 			}
 		}

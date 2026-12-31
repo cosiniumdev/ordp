@@ -32,6 +32,7 @@ Profile :: struct {
 	enable_mic:   bool                    `json:"enable_mic"`,
 	no_clipboard: bool                    `json:"no_clipboard"`,
 	no_hidpi:     bool                    `json:"no_hidpi"`,
+	pq_tunnel:    bool                    `json:"pq_tunnel"`,
 	cert_sha256:  string                  `json:"cert_sha256"`,
 	drives:       [dynamic]Shared_Drive   `json:"drives"`,
 }
@@ -114,6 +115,7 @@ profile_clone :: proc(p: Profile, allocator := context.allocator) -> Profile {
 		enable_mic   = p.enable_mic,
 		no_clipboard = p.no_clipboard,
 		no_hidpi     = p.no_hidpi,
+		pq_tunnel    = p.pq_tunnel,
 		cert_sha256  = strings.clone(p.cert_sha256, allocator),
 		drives       = drives,
 	}
@@ -292,6 +294,8 @@ parse_conns_conf :: proc(s: ^Profile_Store, content: string) {
 			cur.no_clipboard = parse_bool_val(val)
 		case "no_hidpi":
 			cur.no_hidpi = parse_bool_val(val)
+		case "pq_tunnel":
+			cur.pq_tunnel = parse_bool_val(val)
 		case "cert_sha256", "cert_pin", "cert":
 			cur.cert_sha256 = val
 		case "drive":
@@ -409,6 +413,9 @@ store_save :: proc(s: ^Profile_Store) -> bool {
 		}
 		if p.no_hidpi {
 			strings.write_string(&sb, "no_hidpi=true\n")
+		}
+		if p.pq_tunnel {
+			strings.write_string(&sb, "pq_tunnel=true\n")
 		}
 		if len(p.cert_sha256) > 0 {
 			fmt.sbprintf(&sb, "cert_sha256=%s\n", sanitize_conf_value(p.cert_sha256))

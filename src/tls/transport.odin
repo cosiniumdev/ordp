@@ -5,10 +5,14 @@ import "core:fmt"
 import "core:net"
 import "core:slice"
 import "core:strings"
-import "core:sys/posix"
 
-foreign import libssl "system:ssl"
-foreign import libcrypto "system:crypto"
+when ODIN_OS == .Windows {
+	foreign import libssl "system:libssl"
+	foreign import libcrypto "system:libcrypto"
+} else {
+	foreign import libssl "system:ssl"
+	foreign import libcrypto "system:crypto"
+}
 
 SSL_CTX :: struct {}
 SSL :: struct {}
@@ -28,8 +32,9 @@ SSL_ERROR_WANT_WRITE  :: 3
 SSL_ERROR_SYSCALL     :: 5
 SSL_ERROR_ZERO_RETURN :: 6
 
-SSL_CTRL_SET_TLSEXT_HOSTNAME :: 55
-TLSEXT_NAMETYPE_host_name    :: 0
+SSL_CTRL_SET_TLSEXT_HOSTNAME  :: 55
+SSL_CTRL_GET_NEGOTIATED_GROUP :: 134
+TLSEXT_NAMETYPE_host_name     :: 0
 
 @(default_calling_convention = "c")
 foreign libssl {
@@ -55,11 +60,14 @@ foreign libssl {
 	SSL_get_version :: proc(ssl: ^SSL) -> cstring ---
 	SSL_get_current_cipher :: proc(ssl: ^SSL) -> ^SSL_CIPHER ---
 	SSL_CIPHER_get_name :: proc(cipher: ^SSL_CIPHER) -> cstring ---
+	SSL_group_to_name :: proc(ssl: ^SSL, id: c.int) -> cstring ---
 }
 
 @(default_calling_convention = "c")
 foreign libcrypto {
 	X509_free :: proc(a: ^X509) ---
+	X509_get0_pubkey :: proc(x: ^X509) -> ^EVP_PKEY ---
+	EVP_PKEY_get0_type_name :: proc(key: ^EVP_PKEY) -> cstring ---
 	X509_get_X509_PUBKEY :: proc(x: ^X509) -> ^X509_PUBKEY ---
 	X509_PUBKEY_get0_param :: proc(
 		ppkalg: ^^ASN1_OBJECT,
@@ -109,6 +117,8 @@ Transport :: struct {
 	cert_issuer:       string,
 	tls_version:       string,
 	tls_cipher:        string,
+	tls_group:         string, // Negotiated key-exchange group (e.g. X25519MLKEM768, X25519)
+	cert_key_type:     string, // Peer certificate public-key algorithm (e.g. RSA, ED25519, ML-DSA-65)
 }
 
 @(private)
@@ -122,75 +132,6 @@ log_openssl_errors :: proc(prefix: string) {
 		ERR_error_string_n(e, raw_data(buf[:]), len(buf))
 		fmt.eprintf("%s: OpenSSL: %s\n", prefix, cstring(raw_data(buf[:])))
 	}
-}
-
-transport_connect :: proc(host: string, port: u16, verbose := false) -> (t: Transport, err: Error) {
-	t.verbose = verbose
-
-	// Use OS getaddrinfo so /etc/hosts, nsswitch.conf (libvirt, mDNS, systemd-resolved),
-	// DNS search domains, and both IPv4/IPv6 work identically to native C clients.
-	c_host := strings.clone_to_cstring(host, context.temp_allocator)
-	c_port := strings.clone_to_cstring(fmt.tprintf("%d", port), context.temp_allocator)
-
-	hints: posix.addrinfo
-	hints.ai_family = .UNSPEC
-	hints.ai_socktype = .STREAM
-	hints.ai_protocol = .TCP
-
-	res: ^posix.addrinfo = nil
-	gai_err := posix.getaddrinfo(c_host, c_port, &hints, &res)
-	if gai_err != nil || res == nil {
-		fmt.eprintf("[tls] getaddrinfo(%s:%d) failed: %s\n", host, port, posix.gai_strerror(gai_err))
-		return t, .Resolve_Failed
-	}
-	defer posix.freeaddrinfo(res)
-
-	last_errno: posix.Errno = .NONE
-	for ai := res; ai != nil; ai = ai.ai_next {
-		addr_buf: [64]u8
-		addr_str := "<unknown>"
-		if ai.ai_family == .INET {
-			sin := cast(^posix.sockaddr_in)ai.ai_addr
-			if s := posix.inet_ntop(.INET, &sin.sin_addr, raw_data(addr_buf[:]), len(addr_buf)); s != nil {
-				addr_str = string(s)
-			}
-		} else if ai.ai_family == .INET6 {
-			sin6 := cast(^posix.sockaddr_in6)ai.ai_addr
-			if s := posix.inet_ntop(.INET6, &sin6.sin6_addr, raw_data(addr_buf[:]), len(addr_buf)); s != nil {
-				addr_str = string(s)
-			}
-		}
-
-		if verbose {
-			fmt.printf("[tls] trying %s:%d (family=%v)...\n", addr_str, port, ai.ai_family)
-		}
-
-		fd := posix.socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol)
-		if fd < 0 {
-			last_errno = posix.errno()
-			continue
-		}
-
-		if posix.connect(fd, ai.ai_addr, ai.ai_addrlen) == .OK {
-			t.sock = net.TCP_Socket(fd)
-			t.host = strings.clone(host)
-			_ = net.set_option(t.sock, .TCP_Nodelay, true)
-			t.connected = true
-			if verbose {
-				fmt.printf("[tls] TCP connected to %s:%d (fd=%d)\n", addr_str, port, int(fd))
-			}
-			return t, .None
-		}
-
-		last_errno = posix.errno()
-		if verbose {
-			fmt.printf("[tls] connect(%s:%d) failed: %s (%v)\n", addr_str, port, posix.strerror(last_errno), last_errno)
-		}
-		posix.close(fd)
-	}
-
-	fmt.eprintf("[tls] could not connect to %s:%d: %s (%v)\n", host, port, posix.strerror(last_errno), last_errno)
-	return t, .Connect_Failed
 }
 
 // Upgrade an existing plaintext TCP connection to TLS (required after X.224 Negotiation Confirm).
@@ -244,7 +185,7 @@ transport_upgrade_tls :: proc(t: ^Transport, allocator := context.allocator) -> 
 	ret := SSL_connect(ssl)
 	if ret != 1 {
 		ssl_err := SSL_get_error(ssl, ret)
-		fmt.eprintf("[tls] SSL_connect failed (ret=%d, ssl_err=%d, errno=%v)\n", ret, ssl_err, posix.errno())
+		fmt.eprintf("[tls] SSL_connect failed (ret=%d, ssl_err=%d, errno=%d)\n", ret, ssl_err, last_socket_errno())
 		log_openssl_errors("[tls] SSL_connect")
 		SSL_free(ssl)
 		SSL_CTX_free(ctx)
@@ -264,8 +205,13 @@ transport_upgrade_tls :: proc(t: ^Transport, allocator := context.allocator) -> 
 			t.tls_cipher = strings.clone(string(cname), allocator)
 		}
 	}
+	if gid := SSL_ctrl(ssl, SSL_CTRL_GET_NEGOTIATED_GROUP, 0, nil); gid > 0 {
+		if gname := SSL_group_to_name(ssl, c.int(gid)); gname != nil {
+			t.tls_group = strings.clone(string(gname), allocator)
+		}
+	}
 	if t.verbose {
-		fmt.printf("[tls] TLS established: %s cipher=%s\n", t.tls_version, t.tls_cipher)
+		fmt.printf("[tls] TLS established: %s cipher=%s group=%s\n", t.tls_version, t.tls_cipher, t.tls_group)
 	}
 
 	// Extract server leaf certificate public key bytes, SHA-256 digest, subject/issuer, and CA verification status.
@@ -298,9 +244,15 @@ transport_upgrade_tls :: proc(t: ^Transport, allocator := context.allocator) -> 
 		}
 	}
 
+	if pk := X509_get0_pubkey(cert); pk != nil {
+		if tname := EVP_PKEY_get0_type_name(pk); tname != nil {
+			t.cert_key_type = strings.clone(string(tname), allocator)
+		}
+	}
+
 	if t.verbose {
-		fmt.printf("[tls] cert ca_verified=%v reason='%s' subject='%s'\n",
-			t.cert_ca_verified, t.cert_verify_error, t.cert_subject)
+		fmt.printf("[tls] cert key=%s ca_verified=%v reason='%s' subject='%s'\n",
+			t.cert_key_type, t.cert_ca_verified, t.cert_verify_error, t.cert_subject)
 	}
 
 	md_len: c.uint = 0
@@ -360,7 +312,7 @@ transport_read :: proc(t: ^Transport, buf: []u8) -> (n: int, err: Error) {
 			return 0, .EOF
 		case:
 			if t.verbose {
-				fmt.eprintf("[tls] SSL_read error (ret=%d, ssl_err=%d, errno=%v)\n", ret, ssl_err, posix.errno())
+				fmt.eprintf("[tls] SSL_read error (ret=%d, ssl_err=%d, errno=%d)\n", ret, ssl_err, last_socket_errno())
 				log_openssl_errors("[tls] SSL_read")
 			}
 			return 0, .IO_Error
@@ -415,7 +367,7 @@ transport_write_all :: proc(t: ^Transport, data: []u8) -> Error {
 				continue
 			}
 			if t.verbose {
-				fmt.eprintf("[tls] SSL_write error (ret=%d, ssl_err=%d, errno=%v)\n", ret, ssl_err, posix.errno())
+				fmt.eprintf("[tls] SSL_write error (ret=%d, ssl_err=%d, errno=%d)\n", ret, ssl_err, last_socket_errno())
 				log_openssl_errors("[tls] SSL_write")
 			}
 			return .IO_Error
@@ -480,6 +432,14 @@ transport_close :: proc(t: ^Transport) {
 	if len(t.tls_cipher) > 0 {
 		delete(t.tls_cipher)
 		t.tls_cipher = ""
+	}
+	if len(t.tls_group) > 0 {
+		delete(t.tls_group)
+		t.tls_group = ""
+	}
+	if len(t.cert_key_type) > 0 {
+		delete(t.cert_key_type)
+		t.cert_key_type = ""
 	}
 	t.tls_active = false
 	t.has_peer_cert = false

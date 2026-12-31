@@ -1243,7 +1243,9 @@ display_release_all_keys :: proc(d: ^Display, allocator := context.temp_allocato
 }
 
 poll_raw_event :: proc() -> (ev: sdl.Event, ok: bool) {
-	return ev, sdl.PollEvent(&ev)
+	// Assign ok first: in `return ev, f(&ev)` the compiler copies ev before the call.
+	ok = sdl.PollEvent(&ev)
+	return
 }
 
 event_window_id :: proc(ev: ^sdl.Event) -> sdl.WindowID {
