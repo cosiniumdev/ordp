@@ -58,10 +58,13 @@ Server_Config :: struct {
 	no_clipboard: bool,
 	no_audio:     bool,
 	audio_device: string,
-	session_cmd:  string,
-	runtime_dir:  string,
-	once:         bool,
-	verbose:      bool,
+	session_cmd:     string,
+	runtime_dir:     string,
+	virtual_display: bool,
+	virtual_w:       int,
+	virtual_h:       int,
+	once:            bool,
+	verbose:         bool,
 }
 
 when ODIN_OS == .Darwin {
@@ -332,7 +335,15 @@ handle_rdpsnd_client_pdu :: proc(s: ^Session, payload: []u8) -> tls.Error {
 			return werr
 		}
 	}
-	when ODIN_OS != .Darwin {
+	when ODIN_OS == .Darwin {
+		if ev.ready_changed && s.audio_backend_ok && s.use_mac {
+			fmt_sel := s.rdpsnd_srv.selected_format
+			if !macos_audio_configure(&s.mac, fmt_sel.samples_per_sec, fmt_sel.channels) {
+				s.audio_backend_ok = false
+				_ = send_rdpsnd_pdu(s, rdpsnd.encode_server_close(context.temp_allocator))
+			}
+		}
+	} else {
 		if ev.ready_changed && s.audio_backend_ok && !s.audio_cap.active && !s.audio_cap.failed {
 			fmt_sel := s.rdpsnd_srv.selected_format
 			if !audio_capture_start(&s.audio_cap, fmt_sel.samples_per_sec, fmt_sel.channels, s.cfg.audio_device, s.cfg.verbose) {
@@ -549,6 +560,44 @@ send_dirty_frame :: proc(s: ^Session, tick_ms: u64) -> tls.Error {
 			if !s.full_redraw && !s.mac_dirty {
 				return .None
 			}
+			// Zero-copy 420v IOSurface -> VideoToolbox fast path (zero CPU pixel copy / tile diffing).
+			if s.mac.zero_copy_nv12 && s.avc420_enabled && s.h264.ready {
+				dirty_zc := make([dynamic]egfx.Rect16, 0, 32, context.temp_allocator)
+				pb, pb_ok := macos_capture_take_pixel_buffer(&s.mac, &dirty_zc, s.full_redraw)
+				if !pb_ok {
+					return .None
+				}
+				defer CVPixelBufferRelease(pb)
+				s.mac_dirty = false
+				if len(dirty_zc) == 0 {
+					return .None
+				}
+				if !h264_encoder_encode_pixel_buffer(&s.h264, pb, &s.annexb_buf, s.full_redraw) {
+					return .None
+				}
+				s.frame_id += 1
+				fid := s.frame_id
+				s.frames_in_flight += 1
+
+				qp_val := u8(clamp(s.cfg.crf if s.cfg.crf > 0 else 24, 16, 40))
+				avc_stream := egfx.encode_avc420_stream(dirty_zc[:], s.annexb_buf[:], qp_val, 100, context.temp_allocator)
+				batch := wire.write_buf_init(64 + len(avc_stream), context.temp_allocator)
+				wire.write_bytes(&batch, egfx.encode_start_frame(fid, u32(tick_ms & 0xFFFFFFFF), context.temp_allocator))
+				wire.write_bytes(&batch, egfx.encode_wire_to_surface_1(
+					0,
+					egfx.CODEC_AVC420,
+					egfx.PIXEL_FORMAT_XRGB_8888,
+					egfx.Rect16{0, 0, u16(s.width), u16(s.height)},
+					avc_stream,
+					context.temp_allocator,
+				))
+				wire.write_bytes(&batch, egfx.encode_end_frame(fid, context.temp_allocator))
+				if err := send_egfx_batch(s, wire.write_buf_bytes(&batch), compress = false); err != .None {
+					return err
+				}
+				s.full_redraw = false
+				return .None
+			}
 			if !macos_capture_copy(&s.mac, s.fb, s.width, s.height) {
 				return .None
 			}
@@ -725,6 +774,15 @@ handle_egfx_client_pdu :: proc(s: ^Session, data: []u8) -> tls.Error {
 					ver, flags, _ = egfx.select_caps_confirm_ex(caps, false)
 				}
 			}
+			// If a client does not support H.264 AVC420 while macOS opened in 420v zero-copy mode,
+			// fall back cleanly to BGRA capture for ZGFX tiles.
+			when ODIN_OS == .Darwin {
+				if s.use_mac && s.mac.zero_copy_nv12 && !s.avc420_enabled {
+					s.mac.zero_copy_nv12 = false
+					s.mac.last_reopen_try = {}
+					_, _ = macos_backend_reopen(&s.mac)
+				}
+			}
 			if s.cfg.verbose {
 				fmt.printf("[ordpd] EGFX CapsAdvertise (%d sets) -> CapsConfirm v=0x%08x flags=0x%08x avc420=%v (%s)\n",
 					len(caps), ver, flags, s.avc420_enabled, s.h264.backend_name if s.avc420_enabled else "zgfx-tiles")
@@ -770,8 +828,14 @@ handle_drdynvc_payload :: proc(s: ^Session, raw_svc: []u8) -> tls.Error {
 		if werr := send_drdynvc_control(s, dvc.encode_create_request(EGFX_DVC_ID, dvc.EGFX_CHANNEL_NAME, context.temp_allocator)); werr != .None {
 			return werr
 		}
-		if werr := send_drdynvc_control(s, dvc.encode_create_request(DISP_DVC_ID, dvc.DISP_CHANNEL_NAME, context.temp_allocator)); werr != .None {
-			return werr
+		open_disp := true
+		when ODIN_OS == .Darwin {
+			open_disp = !s.use_mac
+		}
+		if open_disp {
+			if werr := send_drdynvc_control(s, dvc.encode_create_request(DISP_DVC_ID, dvc.DISP_CHANNEL_NAME, context.temp_allocator)); werr != .None {
+				return werr
+			}
 		}
 		if s.audio_backend_ok {
 			if werr := send_drdynvc_control(s, dvc.encode_create_request(RDPSND_DVC_ID, rdpsnd.DVC_CHANNEL_NAME, context.temp_allocator)); werr != .None {
@@ -938,6 +1002,7 @@ handle_client_connection :: proc(
 			h264_encoder_destroy(&s.h264)
 			delete(s.annexb_buf)
 			if s.use_mac {
+				macos_audio_log_diag(&s.mac, on_close = true)
 				macos_backend_close(&s.mac)
 			}
 		} else {
@@ -1168,7 +1233,9 @@ handle_client_connection :: proc(
 					return
 				}
 			}
-			if macos_backend_open(&s.mac, s.width, s.height, cfg.verbose) {
+			want_audio := !cfg.no_audio && !s.client_no_audio && (s.drdynvc_channel_id != 0 || s.rdpsnd_channel_id != 0)
+			want_zc_nv12 := (cfg.encoder_mode != .None)
+			if macos_backend_open(&s.mac, s.width, s.height, s.desktop_scale, want_audio, want_zc_nv12, cfg.verbose) {
 				s.use_mac = true
 				s.mac_dirty = true
 				s.attach_gen = s.mac.attach_gen
@@ -1285,7 +1352,11 @@ handle_client_connection :: proc(
 	}
 
 	// Probe host sound backend once before advertising RDPSND (fail-soft: never hangs or spams).
-	when ODIN_OS != .Darwin {
+	when ODIN_OS == .Darwin {
+		if !cfg.no_audio && !s.client_no_audio && s.use_mac && s.mac.audio_active && (s.drdynvc_channel_id != 0 || s.rdpsnd_channel_id != 0) {
+			s.audio_backend_ok = true
+		}
+	} else {
 		if !cfg.no_audio && !s.client_no_audio && (s.drdynvc_channel_id != 0 || s.rdpsnd_channel_id != 0) {
 			_, s.audio_backend_ok = audio_probe_monitor_source(cfg.audio_device, cfg.verbose, context.temp_allocator)
 		}
@@ -1363,13 +1434,42 @@ handle_client_connection :: proc(
 					nfds += 1
 				}
 			}
-			_ = posix.poll(&pfds[0], nfds, 16)
+			poll_ms := i32(16)
+			when ODIN_OS == .Darwin {
+				if s.use_mac && !s.mac_dirty && !s.full_redraw {
+					// wake_fds wakes poll() immediately on video frames, audio chunks, or stream stop.
+					poll_ms = 100
+				}
+			}
+			_ = posix.poll(&pfds[0], nfds, poll_ms)
 		}
 
 		// Drain desktop events (ScreenCaptureKit + NSPasteboard on macOS, XDamage + X11 Clipboard on Linux/FreeBSD)
 		when ODIN_OS == .Darwin {
 			if s.use_mac {
-				dmg, new_mac_text, has_new_text := macos_poll_events(&s.mac, context.temp_allocator)
+				dmg, needs_reopen, new_mac_text, has_new_text := macos_poll_events(&s.mac, context.temp_allocator)
+				if needs_reopen {
+					reopen_ok, resized := macos_backend_reopen(&s.mac)
+					if reopen_ok {
+						if resized {
+							fmt.printf("[ordpd] %s: macOS display reconfigured -> %dx%d\n", s.peer_ip, s.mac.width, s.mac.height)
+							session_alloc_framebuffer(&s, s.mac.width, s.mac.height)
+							if s.avc420_enabled {
+								crf := s.cfg.crf if s.cfg.crf > 0 else 24
+								s.avc420_enabled = h264_encoder_init(&s.h264, s.width, s.height, s.cfg.encoder_mode, crf, s.cfg.verbose, s.cfg.vaapi_device)
+							}
+							if s.egfx_ready {
+								s.frames_in_flight = 0
+								if werr := send_egfx_surface_setup(&s, delete_existing = true); werr != .None {
+									s.running = false
+									break
+								}
+							}
+						}
+						s.mac_dirty = true
+						s.full_redraw = true
+					}
+				}
 				if dmg {
 					s.mac_dirty = true
 				}
@@ -1565,7 +1665,31 @@ handle_client_connection :: proc(
 		}
 
 		// Stream captured audio chunks when RDPSND is active (fail-soft with silence suppression)
-		when ODIN_OS != .Darwin {
+		when ODIN_OS == .Darwin {
+			if s.running && s.use_mac && s.mac.audio_ready && s.rdpsnd_srv.state == .Ready {
+				macos_audio_log_diag(&s.mac)
+				for _ in 0 ..< 4 {
+					if !macos_audio_pop_chunk(&s.mac, &pcm_chunk) {
+						break
+					}
+					ts_ms := u32(time.duration_milliseconds(time.diff(start_time, time.now())))
+					apdus := rdpsnd.server_encode_audio_chunk(&s.rdpsnd_srv, pcm_chunk[:], ts_ms, context.temp_allocator)
+					if cfg.verbose && (s.mac.audio_chunks_sent == 1 || s.mac.audio_chunks_sent % 100 == 0) {
+						fmt.printf("[audio-macos] -> rdpsnd wave #%d (%dB, in_flight=%d, pdus=%d)\n",
+							s.mac.audio_chunks_sent, len(pcm_chunk), s.rdpsnd_srv.blocks_in_flight, len(apdus))
+					}
+					for ap in apdus {
+						if werr := send_rdpsnd_pdu(&s, ap); werr != .None {
+							s.running = false
+							break
+						}
+					}
+					if !s.running {
+						break
+					}
+				}
+			}
+		} else {
 			if s.running && s.audio_cap.active && s.rdpsnd_srv.state == .Ready {
 				for _ in 0 ..< 4 {
 					has_pcm, just_failed := audio_capture_pop_chunk(&s.audio_cap, &pcm_chunk)

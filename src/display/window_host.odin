@@ -45,6 +45,7 @@ Tab_Bar_Hit_Kind :: enum {
 	Toggle_Diag,
 	Toggle_Pin,
 	Toggle_Fullscreen,
+	Show_About,
 	Reconnect_Tab,
 }
 
@@ -125,6 +126,7 @@ sdl_video_ensure_init :: proc(sw_render: bool) -> bool {
 		return false
 	}
 	_ = sdl.SetHint(sdl.HINT_MOUSE_DPI_SCALE_CURSORS, "1")
+	app_menu_install()
 	return true
 }
 
@@ -540,6 +542,8 @@ build_hamburger_entries :: proc(w: ^Window_Host, tab_count: int, active_clip: bo
 		n += 1
 	}
 	buf[n] = Menu_Entry{label = "Fullscreen", kind = .Toggle_Fullscreen, checkable = true, checked = w.fullscreen}
+	n += 1
+	buf[n] = Menu_Entry{label = "About ordp", kind = .Show_About}
 	n += 1
 	return buf[:n]
 }

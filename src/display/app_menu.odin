@@ -12,6 +12,7 @@ App_Menu_Action :: enum int {
 	Toggle_Diag      = 6,
 	Toggle_Fullscreen = 7,
 	Toggle_Grab      = 8,
+	About            = 9,
 }
 
 @(private)

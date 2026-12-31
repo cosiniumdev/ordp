@@ -55,6 +55,7 @@ print_usage :: proc() {
 	fmt.println("  --no-pam                       Disable PAM check (authenticate via NTLM DB only)")
 	fmt.println("  --allow-root-login             Allow root RDP logins when running as system daemon")
 	fmt.println("  --proxy <host:port>            Run in PQ-TLS proxy mode forwarding to <host:port>")
+	fmt.println("  --virtual-display [WxH]        Create a macOS virtual HiDPI display (default: 3840x2160)")
 	fmt.println("  --once                         Serve a single client connection then exit")
 	fmt.println("  -v, --verbose                  Enable verbose protocol logging")
 	fmt.println("  -h, --help                     Show this help")
@@ -223,6 +224,20 @@ main :: proc() {
 			}
 			i += 1
 			cfg.audio_device = args[i]
+		case "--virtual-display":
+			cfg.virtual_display = true
+			if i + 1 < len(args) && !strings.has_prefix(args[i + 1], "-") {
+				spec := strings.to_lower(args[i + 1], context.temp_allocator)
+				if xidx := strings.index_byte(spec, 'x'); xidx > 0 && xidx + 1 < len(spec) {
+					vw, wok := strconv.parse_int(spec[:xidx])
+					vh, hok := strconv.parse_int(spec[xidx + 1:])
+					if wok && hok && vw >= 1280 && vh >= 720 {
+						cfg.virtual_w = vw
+						cfg.virtual_h = vh
+						i += 1
+					}
+				}
+			}
 		case "--once":
 			cfg.once = true
 		case "--list-sessions":
@@ -560,12 +575,37 @@ main :: proc() {
 	when ODIN_OS == .Darwin {
 		fmt.printf("[ordpd] listening on %s:%d (macOS single-user, auth=%v, pam=%v, backend=%v, encoder=%v)\n",
 			cfg.listen_addr, ln.port, cfg.auth_mode, cfg.use_pam, cfg.backend, cfg.encoder_mode)
+		server_pm_id: IOPMAssertionID
+		has_server_pm := false
+		if cfg.backend != .Test {
+			_ = macos_check_screen_recording_permission()
+			_ = macos_check_accessibility_permission()
+			if cfg.virtual_display {
+				vw := cfg.virtual_w if cfg.virtual_w >= 1280 else 3840
+				vh := cfg.virtual_h if cfg.virtual_h >= 720 else 2160
+				macos_virtual_display_arm(vw, vh)
+			}
+			if aid, aok := macos_sleep_assertion_acquire(); aok {
+				server_pm_id = aid
+				has_server_pm = true
+				fmt.println("[ordpd] macOS display sleep prevention active (PreventUserIdleDisplaySleep)")
+			}
+		}
+		defer {
+			macos_virtual_display_shutdown()
+			if has_server_pm {
+				macos_sleep_assertion_release(server_pm_id)
+			}
+		}
 	} else {
 		fmt.printf("[ordpd] listening on %s:%d (auth=%v, pam=%v, backend=%v, encoder=%v)\n",
 			cfg.listen_addr, ln.port, cfg.auth_mode, cfg.use_pam, cfg.backend, cfg.encoder_mode)
 	}
 
 	for !sync.atomic_load(&g_shutdown) {
+		when ODIN_OS == .Darwin {
+			macos_pump_runloop()
+		}
 		if !tls.listener_poll_accept(&ln, 200) {
 			continue
 		}

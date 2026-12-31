@@ -2874,6 +2874,11 @@ main :: proc() {
 						client_window_sync_aspect_lock(cw, !cw.host.fullscreen)
 						client_window_schedule_active_resize(cw)
 						app_sync_menu(&app)
+					case .Show_About:
+						if active != nil {
+							session_release_keys(active)
+						}
+						display.show_about_dialog(&app.font, app_tick_background, &app)
 					}
 				}
 
@@ -2924,6 +2929,8 @@ main :: proc() {
 			case .Toggle_Grab:
 				_ = display.window_host_toggle_grab(&cw.host)
 				client_window_update_title(cw)
+			case .About:
+				display.show_about_dialog(&app.font, app_tick_background, &app)
 			}
 			app_sync_menu(&app)
 		}

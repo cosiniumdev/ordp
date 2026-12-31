@@ -73,6 +73,8 @@ kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange :: u32(0x34323076) // '420v' (BT
 @(private)
 kCFNumberSInt32Type :: c.int(3)
 @(private)
+kCFNumberSInt64Type :: c.int(4)
+@(private)
 kCFNumberFloat32Type :: c.int(5)
 
 @(private)
@@ -88,8 +90,11 @@ VTCompressionOutputCallback :: #type proc "c" (
 foreign CoreFoundation {
 	kCFBooleanTrue: CFBooleanRef
 	kCFBooleanFalse: CFBooleanRef
+	kCFRunLoopDefaultMode: CFStringRef
 	kCFTypeDictionaryKeyCallBacks: u8
 	kCFTypeDictionaryValueCallBacks: u8
+
+	CFRunLoopRunInMode :: proc(mode: CFStringRef, seconds: f64, returnAfterSourceHandled: u8) -> i32 ---
 
 	CFDictionaryCreate :: proc(
 		allocator: CFAllocatorRef,
@@ -100,6 +105,9 @@ foreign CoreFoundation {
 		valueCallBacks: rawptr,
 	) -> CFDictionaryRef ---
 	CFNumberCreate :: proc(allocator: CFAllocatorRef, theType: c.int, valuePtr: rawptr) -> CFNumberRef ---
+	CFNumberGetValue :: proc(number: CFNumberRef, theType: c.int, valuePtr: rawptr) -> u8 ---
+	CFGetTypeID :: proc(cf: CFTypeRef) -> c.ulong ---
+	CFDictionaryGetTypeID :: proc() -> c.ulong ---
 	CFArrayGetCount :: proc(theArray: CFArrayRef) -> CFIndex ---
 	CFArrayGetValueAtIndex :: proc(theArray: CFArrayRef, idx: CFIndex) -> rawptr ---
 	CFDictionaryGetValue :: proc(theDict: CFDictionaryRef, key: rawptr) -> rawptr ---
@@ -116,6 +124,7 @@ foreign CoreVideo {
 		pixelBufferAttributes: CFDictionaryRef,
 		pixelBufferOut: ^CVPixelBufferRef,
 	) -> CVReturn ---
+	CVPixelBufferRetain :: proc(pixelBuffer: CVPixelBufferRef) -> CVPixelBufferRef ---
 	CVPixelBufferRelease :: proc(pixelBuffer: CVPixelBufferRef) ---
 	CVPixelBufferLockBaseAddress :: proc(pixelBuffer: CVPixelBufferRef, lockFlags: u64) -> CVReturn ---
 	CVPixelBufferUnlockBaseAddress :: proc(pixelBuffer: CVPixelBufferRef, unlockFlags: u64) -> CVReturn ---
@@ -152,9 +161,11 @@ foreign VideoToolbox {
 	kVTCompressionPropertyKey_RealTime: CFStringRef
 	kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef
 	kVTCompressionPropertyKey_ProfileLevel: CFStringRef
-	kVTProfileLevel_H264_Main_AutoLevel: CFStringRef
+	kVTProfileLevel_H264_High_AutoLevel: CFStringRef
 	kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef
 	kVTCompressionPropertyKey_Quality: CFStringRef
+	kVTCompressionPropertyKey_MaxAllowedFrameQP: CFStringRef
+	kVTCompressionPropertyKey_AverageBitRate: CFStringRef
 	kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef
 
 	VTCompressionSessionCreate :: proc(
@@ -302,30 +313,6 @@ h264_encoder_init :: proc(
 	ew := (w + 1) & ~int(1)
 	eh := (h + 1) & ~int(1)
 
-	pb: CVPixelBufferRef = nil
-	if CVPixelBufferCreate(nil, c.size_t(ew), c.size_t(eh), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &pb) != 0 || pb == nil {
-		return false
-	}
-
-	// Initialize persistent NV12 staging buffer to studio-black (Y=16, UV=128).
-	if CVPixelBufferLockBaseAddress(pb, 0) == 0 {
-		y_plane := CVPixelBufferGetBaseAddressOfPlane(pb, 0)
-		uv_plane := CVPixelBufferGetBaseAddressOfPlane(pb, 1)
-		y_stride := int(CVPixelBufferGetBytesPerRowOfPlane(pb, 0))
-		uv_stride := int(CVPixelBufferGetBytesPerRowOfPlane(pb, 1))
-		if y_plane != nil {
-			for row in 0 ..< eh {
-				mem.set(y_plane[row * y_stride:], 16, ew)
-			}
-		}
-		if uv_plane != nil {
-			for row in 0 ..< eh / 2 {
-				mem.set(uv_plane[row * uv_stride:], 128, ew)
-			}
-		}
-		_ = CVPixelBufferUnlockBaseAddress(pb, 0)
-	}
-
 	sess: VTCompressionSessionRef = nil
 	st := VTCompressionSessionCreate(
 		nil,
@@ -340,13 +327,12 @@ h264_encoder_init :: proc(
 		&sess,
 	)
 	if st != 0 || sess == nil {
-		CVPixelBufferRelease(pb)
 		return false
 	}
 
 	_ = VTSessionSetProperty(sess, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
 	_ = VTSessionSetProperty(sess, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
-	_ = VTSessionSetProperty(sess, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel)
+	_ = VTSessionSetProperty(sess, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel)
 
 	kf_interval := i32(120)
 	if cf_kf := CFNumberCreate(nil, kCFNumberSInt32Type, &kf_interval); cf_kf != nil {
@@ -354,17 +340,36 @@ h264_encoder_init :: proc(
 		CFRelease(cf_kf)
 	}
 
-	// Map CRF 16..40 onto VideoToolbox normalized quality 0.90..0.30.
-	q_val := clamp(1.0 - f32(crf - 12) / 40.0, 0.30, 0.92)
+	// Cap worst-case quantization so HiDPI desktop text stays sharp, and configure quality/bitrate.
+	max_qp := i32(clamp(crf, 16, 40))
+	if cf_qp := CFNumberCreate(nil, kCFNumberSInt32Type, &max_qp); cf_qp != nil {
+		_ = VTSessionSetProperty(sess, kVTCompressionPropertyKey_MaxAllowedFrameQP, cf_qp)
+		CFRelease(cf_qp)
+	}
+
+	// Map CRF 16..40 onto VideoToolbox normalized quality 0.92..0.40 (default crf=24 -> 0.80).
+	q_val := clamp(1.0 - f32(crf - 12) / 50.0, 0.40, 0.92)
+	q_st: OSStatus = -1
 	if cf_q := CFNumberCreate(nil, kCFNumberFloat32Type, &q_val); cf_q != nil {
-		_ = VTSessionSetProperty(sess, kVTCompressionPropertyKey_Quality, cf_q)
+		q_st = VTSessionSetProperty(sess, kVTCompressionPropertyKey_Quality, cf_q)
 		CFRelease(cf_q)
+	}
+	// If Quality mode is unsupported in real-time mode, fall back to a resolution-scaled bitrate
+	// (e.g. ~40 Mbps at 4K default crf=24) so VideoToolbox does not starve 4K desktop detail.
+	if q_st != 0 {
+		px_scale := f64(ew * eh) / f64(1920 * 1080)
+		base_bps := 10_000_000.0 * px_scale * f64(clamp(1.6 - f32(crf - 16) * 0.04, 0.4, 1.8))
+		avg_br := i32(clamp(base_bps, 2_000_000.0, 80_000_000.0))
+		if cf_br := CFNumberCreate(nil, kCFNumberSInt32Type, &avg_br); cf_br != nil {
+			_ = VTSessionSetProperty(sess, kVTCompressionPropertyKey_AverageBitRate, cf_br)
+			CFRelease(cf_br)
+		}
 	}
 
 	_ = VTCompressionSessionPrepareToEncodeFrames(sess)
 
 	enc.session = sess
-	enc.pixbuf = pb
+	enc.pixbuf = nil
 	enc.width = ew
 	enc.height = eh
 	enc.frame_index = 0
@@ -372,37 +377,59 @@ h264_encoder_init :: proc(
 	enc.ready = true
 
 	if verbose {
-		fmt.printf("[h264-enc] initialized 'h264_videotoolbox' (%dx%d, crf=%d, q=%.2f)\n", ew, eh, crf, q_val)
+		fmt.printf("[h264-enc] initialized 'h264_videotoolbox' (%dx%d, crf=%d, q=%.2f, q_st=%d)\n", ew, eh, crf, q_val, q_st)
 	}
 	return true
 }
 
-h264_encoder_encode_dirty :: proc(
-	enc: ^H264_Encoder,
-	bgrx: []u8,
-	src_w, src_h: int,
-	dirty: []egfx.Rect16,
-	out_annexb: ^[dynamic]u8,
-) -> bool {
-	if enc == nil || !enc.ready || len(dirty) == 0 || len(bgrx) < src_w * src_h * 4 {
+@(private)
+vt_ensure_staging_pixbuf :: proc(enc: ^H264_Encoder) -> bool {
+	if enc.pixbuf != nil {
+		return true
+	}
+	pb: CVPixelBufferRef = nil
+	if CVPixelBufferCreate(nil, c.size_t(enc.width), c.size_t(enc.height), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &pb) != 0 || pb == nil {
 		return false
 	}
-	if CVPixelBufferLockBaseAddress(enc.pixbuf, 0) != 0 {
-		return false
-	}
-	y_plane := CVPixelBufferGetBaseAddressOfPlane(enc.pixbuf, 0)
-	uv_plane := CVPixelBufferGetBaseAddressOfPlane(enc.pixbuf, 1)
-	y_stride := int(CVPixelBufferGetBytesPerRowOfPlane(enc.pixbuf, 0))
-	uv_stride := int(CVPixelBufferGetBytesPerRowOfPlane(enc.pixbuf, 1))
-	if y_plane != nil && uv_plane != nil {
-		for r in dirty {
-			bgrx_rect_to_nv12_planes(bgrx, src_w, src_h, y_plane, uv_plane, y_stride, uv_stride, enc.width, enc.height, r)
+	// Initialize persistent NV12 staging buffer to studio-black (Y=16, UV=128).
+	if CVPixelBufferLockBaseAddress(pb, 0) == 0 {
+		y_plane := CVPixelBufferGetBaseAddressOfPlane(pb, 0)
+		uv_plane := CVPixelBufferGetBaseAddressOfPlane(pb, 1)
+		y_stride := int(CVPixelBufferGetBytesPerRowOfPlane(pb, 0))
+		uv_stride := int(CVPixelBufferGetBytesPerRowOfPlane(pb, 1))
+		if y_plane != nil {
+			for row in 0 ..< enc.height {
+				mem.set(y_plane[row * y_stride:], 16, enc.width)
+			}
 		}
+		if uv_plane != nil {
+			for row in 0 ..< enc.height / 2 {
+				mem.set(uv_plane[row * uv_stride:], 128, enc.width)
+			}
+		}
+		_ = CVPixelBufferUnlockBaseAddress(pb, 0)
 	}
-	_ = CVPixelBufferUnlockBaseAddress(enc.pixbuf, 0)
+	enc.pixbuf = pb
+	return true
+}
+
+// Zero-copy fast path: encode a ScreenCaptureKit IOSurface-backed 420v CVPixelBuffer
+// directly in Apple VideoToolbox without any CPU frame copies or YUV conversion.
+h264_encoder_encode_pixel_buffer :: proc(
+	enc: ^H264_Encoder,
+	pb: CVPixelBufferRef,
+	out_annexb: ^[dynamic]u8,
+	force_keyframe := false,
+) -> bool {
+	if enc == nil || !enc.ready || pb == nil {
+		return false
+	}
+	if int(CVPixelBufferGetWidth(pb)) != enc.width || int(CVPixelBufferGetHeight(pb)) != enc.height {
+		return false
+	}
 
 	frame_props: CFDictionaryRef = nil
-	if enc.frame_index == 0 {
+	if enc.frame_index == 0 || force_keyframe {
 		k := rawptr(kVTEncodeFrameOptionKey_ForceKeyFrame)
 		v := rawptr(kCFBooleanTrue)
 		frame_props = CFDictionaryCreate(nil, &k, &v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)
@@ -421,12 +448,42 @@ h264_encoder_encode_dirty :: proc(
 	dur := CMTime{value = 1, timescale = 60, flags = kCMTimeFlag_Valid, epoch = 0}
 	enc.frame_index += 1
 
-	st := VTCompressionSessionEncodeFrame(enc.session, enc.pixbuf, pts, dur, frame_props, &req, nil)
+	st := VTCompressionSessionEncodeFrame(enc.session, pb, pts, dur, frame_props, &req, nil)
 	if st != 0 {
 		return false
 	}
 	_ = VTCompressionSessionCompleteFrames(enc.session, kCMTimeInvalid)
 	return req.ok
+}
+
+h264_encoder_encode_dirty :: proc(
+	enc: ^H264_Encoder,
+	bgrx: []u8,
+	src_w, src_h: int,
+	dirty: []egfx.Rect16,
+	out_annexb: ^[dynamic]u8,
+) -> bool {
+	if enc == nil || !enc.ready || len(dirty) == 0 || len(bgrx) < src_w * src_h * 4 {
+		return false
+	}
+	if !vt_ensure_staging_pixbuf(enc) {
+		return false
+	}
+	if CVPixelBufferLockBaseAddress(enc.pixbuf, 0) != 0 {
+		return false
+	}
+	y_plane := CVPixelBufferGetBaseAddressOfPlane(enc.pixbuf, 0)
+	uv_plane := CVPixelBufferGetBaseAddressOfPlane(enc.pixbuf, 1)
+	y_stride := int(CVPixelBufferGetBytesPerRowOfPlane(enc.pixbuf, 0))
+	uv_stride := int(CVPixelBufferGetBytesPerRowOfPlane(enc.pixbuf, 1))
+	if y_plane != nil && uv_plane != nil {
+		for r in dirty {
+			bgrx_rect_to_nv12_planes(bgrx, src_w, src_h, y_plane, uv_plane, y_stride, uv_stride, enc.width, enc.height, r)
+		}
+	}
+	_ = CVPixelBufferUnlockBaseAddress(enc.pixbuf, 0)
+
+	return h264_encoder_encode_pixel_buffer(enc, enc.pixbuf, out_annexb, false)
 }
 
 h264_encoder_destroy :: proc(enc: ^H264_Encoder) {

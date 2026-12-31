@@ -760,6 +760,7 @@ prompt_connection :: proc(
 	}
 	defer sdl.DestroyWindow(win)
 	app_icon_apply_to_window(win)
+	app_menu_install()
 	dialog_win_id := sdl.GetWindowID(win)
 
 	ren: ^sdl.Renderer
@@ -1087,6 +1088,16 @@ prompt_connection :: proc(
 		free_all(context.temp_allocator)
 		if on_tick != nil {
 			on_tick(on_tick_data)
+		}
+		for {
+			menu_act, has_act := app_menu_poll_action()
+			if !has_act {
+				break
+			}
+			if menu_act == .About {
+				show_about_dialog(font, on_tick, on_tick_data)
+				dirty = true
+			}
 		}
 
 		// Drain any folder paths chosen asynchronously via the native OS folder dialog.
@@ -1799,6 +1810,7 @@ prompt_certificate_trust :: proc(
 	}
 	defer sdl.DestroyWindow(win)
 	app_icon_apply_to_window(win)
+	app_menu_install()
 	dialog_win_id := sdl.GetWindowID(win)
 
 	ren: ^sdl.Renderer
@@ -1881,6 +1893,16 @@ prompt_certificate_trust :: proc(
 		free_all(context.temp_allocator)
 		if on_tick != nil {
 			on_tick(on_tick_data)
+		}
+		for {
+			menu_act, has_act := app_menu_poll_action()
+			if !has_act {
+				break
+			}
+			if menu_act == .About {
+				show_about_dialog(font, on_tick, on_tick_data)
+				dirty = true
+			}
 		}
 
 		ev: sdl.Event
@@ -2023,4 +2045,230 @@ prompt_certificate_trust :: proc(
 	}
 
 	return accepted
+}
+
+// Show a clean, compact "About ordp" info dialog with logo, bold title, and clickable GitHub repo link.
+show_about_dialog :: proc(
+	font: ^Dialog_Font,
+	on_tick: proc(user_data: rawptr) = nil,
+	on_tick_data: rawptr = nil,
+) {
+	if !sdl_video_ensure_init(false) {
+		return
+	}
+
+	win_w :: 320
+	win_h :: 224
+	win_flags := sdl.WindowFlags{.HIGH_PIXEL_DENSITY}
+	win := sdl.CreateWindow("About ordp", c.int(win_w), c.int(win_h), win_flags)
+	if win == nil {
+		return
+	}
+	defer sdl.DestroyWindow(win)
+	app_icon_apply_to_window(win)
+	app_menu_install()
+	dialog_win_id := sdl.GetWindowID(win)
+
+	ren: ^sdl.Renderer
+	when ODIN_OS == .Linux {
+		ren = sdl.CreateRenderer(win, "software")
+		if ren == nil {
+			ren = sdl.CreateRenderer(win, nil)
+		}
+	} else {
+		ren = sdl.CreateRenderer(win, "metal")
+		if ren == nil {
+			ren = sdl.CreateRenderer(win, nil)
+		}
+		if ren == nil {
+			ren = sdl.CreateRenderer(win, "software")
+		}
+	}
+	if ren == nil {
+		return
+	}
+	defer sdl.DestroyRenderer(ren)
+
+	query_pix :: proc(win: ^sdl.Window, ren: ^sdl.Renderer, lw, lh: int) -> (int, int) {
+		ow, oh: c.int
+		if sdl.GetCurrentRenderOutputSize(ren, &ow, &oh) && ow > 0 && oh > 0 {
+			return int(ow), int(oh)
+		}
+		if sdl.GetWindowSizeInPixels(win, &ow, &oh) && ow > 0 && oh > 0 {
+			return int(ow), int(oh)
+		}
+		return lw, lh
+	}
+
+	pix_w, pix_h := query_pix(win, ren, win_w, win_h)
+	ui_scale := f32(pix_w) / f32(win_w)
+
+	tex := sdl.CreateTexture(ren, .ARGB8888, .STREAMING, c.int(pix_w), c.int(pix_h))
+	if tex == nil {
+		return
+	}
+	_ = sdl.SetTextureScaleMode(tex, .NEAREST)
+	defer if tex != nil { sdl.DestroyTexture(tex) }
+
+	canvas_mem := make([]u8, pix_w * pix_h * 4)
+	defer if canvas_mem != nil { delete(canvas_mem) }
+	cv := Canvas{pixels = canvas_mem, w = pix_w, h = pix_h, scale = ui_scale}
+
+	repo_label :: "github.com/cosiniumdev/ordp"
+	repo_url: cstring : "https://github.com/cosiniumdev/ordp"
+
+	link_tw := measure_text_px(font, 13, repo_label) if font != nil else len(repo_label) * 7
+	link_x := (win_w - link_tw) / 2
+	link_y :: 128
+	link_rect := sdl.Rect{x = c.int(link_x - 4), y = c.int(link_y - 3), w = c.int(link_tw + 8), h = 22}
+
+	close_w :: 92
+	close_h :: 32
+	close_rect := sdl.Rect{x = c.int((win_w - close_w) / 2), y = c.int(win_h - 48), w = close_w, h = close_h}
+
+	hand_cur := sdl.CreateSystemCursor(.POINTER)
+	defer if hand_cur != nil { sdl.DestroyCursor(hand_cur) }
+	default_cur := sdl.GetDefaultCursor()
+	defer if default_cur != nil { _ = sdl.SetCursor(default_cur) }
+
+	done := false
+	dirty := true
+	hover_link := false
+	hover_close := false
+
+	for !done {
+		free_all(context.temp_allocator)
+		if on_tick != nil {
+			on_tick(on_tick_data)
+		}
+		// Drain menu queue while About is already open so clicking About again doesn't stack dialogs.
+		for {
+			_, has_act := app_menu_poll_action()
+			if !has_act {
+				break
+			}
+		}
+
+		ev: sdl.Event
+		for sdl.PollEvent(&ev) {
+			ev_win := event_window_id(&ev)
+			if ev_win != 0 && ev_win != dialog_win_id {
+				continue
+			}
+			#partial switch ev.type {
+			case .QUIT, .WINDOW_CLOSE_REQUESTED:
+				done = true
+			case .WINDOW_EXPOSED, .WINDOW_RESIZED, .WINDOW_FOCUS_GAINED,
+			     .WINDOW_PIXEL_SIZE_CHANGED, .WINDOW_DISPLAY_SCALE_CHANGED:
+				dirty = true
+			case .KEY_DOWN:
+				if ev.key.key == sdl.K_ESCAPE || ev.key.key == sdl.K_RETURN || ev.key.key == sdl.K_KP_ENTER {
+					done = true
+				}
+			case .MOUSE_MOTION:
+				mx := int(ev.motion.x)
+				my := int(ev.motion.y)
+				next_link := point_in_rect(mx, my, link_rect)
+				next_close := point_in_rect(mx, my, close_rect)
+				if next_link != hover_link {
+					hover_link = next_link
+					dirty = true
+					if hover_link && hand_cur != nil {
+						_ = sdl.SetCursor(hand_cur)
+					} else if default_cur != nil {
+						_ = sdl.SetCursor(default_cur)
+					}
+				}
+				if next_close != hover_close {
+					hover_close = next_close
+					dirty = true
+				}
+			case .WINDOW_MOUSE_LEAVE:
+				if hover_link || hover_close {
+					hover_link = false
+					hover_close = false
+					dirty = true
+					if default_cur != nil {
+						_ = sdl.SetCursor(default_cur)
+					}
+				}
+			case .MOUSE_BUTTON_DOWN:
+				if ev.button.button == sdl.BUTTON_LEFT {
+					mx := int(ev.button.x)
+					my := int(ev.button.y)
+					if point_in_rect(mx, my, link_rect) {
+						_ = sdl.OpenURL(repo_url)
+					} else if point_in_rect(mx, my, close_rect) {
+						done = true
+					}
+				}
+			}
+		}
+
+		cur_pw, cur_ph := query_pix(win, ren, win_w, win_h)
+		if cur_pw != pix_w || cur_ph != pix_h {
+			pix_w = cur_pw
+			pix_h = cur_ph
+			ui_scale = f32(pix_w) / f32(win_w)
+			if tex != nil {
+				sdl.DestroyTexture(tex)
+			}
+			delete(canvas_mem)
+			tex = sdl.CreateTexture(ren, .ARGB8888, .STREAMING, c.int(pix_w), c.int(pix_h))
+			if tex != nil {
+				_ = sdl.SetTextureScaleMode(tex, .NEAREST)
+			}
+			canvas_mem = make([]u8, pix_w * pix_h * 4)
+			cv = Canvas{pixels = canvas_mem, w = pix_w, h = pix_h, scale = ui_scale}
+			dirty = true
+		}
+
+		if dirty {
+			dirty = false
+			canvas_clear(&cv, 28, 29, 36)
+
+			// Small logo centered at the top
+			logo_sz :: 56
+			canvas_draw_app_icon(&cv, (win_w - logo_sz) / 2, 22, logo_sz)
+
+			// Bold "ordp" title directly under the logo
+			if font != nil {
+				title :: "ordp"
+				tw := measure_text_px(font, 24, title)
+				tx := (win_w - tw) / 2
+				ty :: 88
+				// Crisp faux-bold pass for strong title weight
+				_ = draw_text_aa(&cv, font, tx, ty, 24, title, 244, 247, 252, win_w - 12)
+				_ = draw_text_aa(&cv, font, tx + 1, ty, 24, title, 244, 247, 252, win_w - 12)
+
+				// Clickable repository link
+				lr: u8 = 132 if hover_link else 94
+				lg: u8 = 198 if hover_link else 172
+				lb: u8 = 255
+				_ = draw_text_aa(&cv, font, link_x, link_y, 13, repo_label, lr, lg, lb, win_w - 12)
+				canvas_fill_rect(&cv, link_x, link_y + 16, link_tw, 1, lr, lg, lb)
+			}
+
+			// Rounded Close button
+			rx, ry, rw, rh := int(close_rect.x), int(close_rect.y), int(close_rect.w), int(close_rect.h)
+			if hover_close {
+				canvas_fill_rounded_rect(&cv, rx, ry, rw, rh, 5.0, 74, 79, 98)
+			} else {
+				canvas_fill_rounded_rect(&cv, rx, ry, rw, rh, 5.0, 56, 59, 72)
+			}
+			if font != nil {
+				ctw := measure_text_px(font, 14, "Close")
+				ctx := rx + max((rw - ctw) / 2, 4)
+				_ = draw_text_aa(&cv, font, ctx, ry + 8, 14, "Close", 232, 236, 246, rx + rw - 4)
+			}
+
+			if tex != nil {
+				_ = sdl.UpdateTexture(tex, nil, raw_data(cv.pixels), c.int(cv.w * 4))
+				_ = sdl.RenderTexture(ren, tex, nil, nil)
+				_ = sdl.RenderPresent(ren)
+			}
+		}
+
+		time.sleep(16 * time.Millisecond)
+	}
 }

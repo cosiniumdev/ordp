@@ -70,7 +70,7 @@ ordp_menu_on_action :: proc "c" (self: objc.id, _cmd: objc.SEL, sender: ^NSMenuI
 		return
 	}
 	tag := intrinsics.objc_send(c.long, sender, "tag")
-	if tag >= c.long(App_Menu_Action.New_Tab) && tag <= c.long(App_Menu_Action.Toggle_Grab) {
+	if tag >= c.long(App_Menu_Action.New_Tab) && tag <= c.long(App_Menu_Action.About) {
 		app_menu_push_action(App_Menu_Action(tag))
 	}
 }
@@ -124,12 +124,8 @@ app_icon_set_dock :: proc(png_bytes: []u8) {
 	intrinsics.objc_send(nil, ns_img, "release")
 }
 
-// Install native macOS Session & View menus into [NSApp mainMenu] (idempotent, call after SDL_Init).
+// Install native macOS About, Session & View menus into [NSApp mainMenu] (idempotent, safe to call after SDL_Init / SDL_CreateWindow).
 app_menu_install :: proc() {
-	if g_menu_installed {
-		return
-	}
-
 	ns_app := intrinsics.objc_send(^NSApplication, NSApplication, "sharedApplication")
 	if ns_app == nil {
 		return
@@ -145,50 +141,96 @@ app_menu_install :: proc() {
 	}
 
 	action_sel := objc.sel_registerName("onMenuAction:")
-	target_cls := objc.objc_lookUpClass("ORDPMenuTarget")
-	if target_cls == nil {
-		ns_obj_cls := objc.objc_getClass("NSObject")
-		target_cls = objc.objc_allocateClassPair(ns_obj_cls, "ORDPMenuTarget", 0)
+	if g_menu_target == nil {
+		target_cls := objc.objc_lookUpClass("ORDPMenuTarget")
 		if target_cls == nil {
+			ns_obj_cls := objc.objc_getClass("NSObject")
+			target_cls = objc.objc_allocateClassPair(ns_obj_cls, "ORDPMenuTarget", 0)
+			if target_cls == nil {
+				return
+			}
+			_ = objc.class_addMethod(target_cls, action_sel, cast(objc.IMP)ordp_menu_on_action, "v@:@")
+			objc.objc_registerClassPair(target_cls)
+		}
+
+		raw_target := cast(^NSObject)objc.class_createInstance(target_cls, 0)
+		if raw_target == nil {
 			return
 		}
-		_ = objc.class_addMethod(target_cls, action_sel, cast(objc.IMP)ordp_menu_on_action, "v@:@")
-		objc.objc_registerClassPair(target_cls)
+		g_menu_target = intrinsics.objc_send(^NSObject, raw_target, "init")
+		if g_menu_target == nil {
+			return
+		}
 	}
 
-	raw_target := cast(^NSObject)objc.class_createInstance(target_cls, 0)
-	if raw_target == nil {
-		return
-	}
-	g_menu_target = intrinsics.objc_send(^NSObject, raw_target, "init")
-	if g_menu_target == nil {
-		return
+	// 0. Hook "About ordp" in the macOS application menu (index 0).
+	// Scan for SDL3's default orderFrontStandardAboutPanel: item (or item 0) and redirect it to our custom About dialog.
+	if intrinsics.objc_send(c.long, main_menu, "numberOfItems") > 0 {
+		app_top := intrinsics.objc_send(^NSMenuItem, main_menu, "itemAtIndex:", c.long(0))
+		if app_top != nil {
+			app_sub := intrinsics.objc_send(^NSMenu, app_top, "submenu")
+			if app_sub != nil {
+				about_sel := objc.sel_registerName("orderFrontStandardAboutPanel:")
+				sub_cnt := intrinsics.objc_send(c.long, app_sub, "numberOfItems")
+				hooked := false
+				for i in 0 ..< sub_cnt {
+					it := intrinsics.objc_send(^NSMenuItem, app_sub, "itemAtIndex:", c.long(i))
+					if it == nil {
+						continue
+					}
+					sel := intrinsics.objc_send(objc.SEL, it, "action")
+					tgt := intrinsics.objc_send(^NSObject, it, "target")
+					if sel == about_sel || (tgt == g_menu_target && intrinsics.objc_send(c.long, it, "tag") == c.long(App_Menu_Action.About)) {
+						intrinsics.objc_send(nil, it, "setTitle:", ns_str("About ordp"))
+						intrinsics.objc_send(nil, it, "setTarget:", g_menu_target)
+						intrinsics.objc_send(nil, it, "setAction:", action_sel)
+						intrinsics.objc_send(nil, it, "setTag:", c.long(App_Menu_Action.About))
+						hooked = true
+						break
+					}
+				}
+				if !hooked {
+					about_item := make_menu_item("About ordp", action_sel, g_menu_target, .About)
+					if sub_cnt > 0 {
+						intrinsics.objc_send(nil, app_sub, "insertItem:atIndex:", about_item, c.long(0))
+						intrinsics.objc_send(nil, app_sub, "insertItem:atIndex:", intrinsics.objc_send(^NSMenuItem, NSMenuItem, "separatorItem"), c.long(1))
+					} else {
+						intrinsics.objc_send(nil, app_sub, "addItem:", about_item)
+						intrinsics.objc_send(nil, app_sub, "addItem:", intrinsics.objc_send(^NSMenuItem, NSMenuItem, "separatorItem"))
+					}
+				}
+			}
+		}
 	}
 
-	// 1. "Session" menu
-	session_menu := intrinsics.objc_send(^NSMenu, intrinsics.objc_send(^NSMenu, NSMenu, "alloc"), "initWithTitle:", ns_str("Session"))
-	if session_menu != nil {
-		intrinsics.objc_send(nil, session_menu, "addItem:", make_menu_item("New Tab", action_sel, g_menu_target, .New_Tab))
-		intrinsics.objc_send(nil, session_menu, "addItem:", make_menu_item("New Window", action_sel, g_menu_target, .New_Window))
-		intrinsics.objc_send(nil, session_menu, "addItem:", make_menu_item("Detach Tab to Window", action_sel, g_menu_target, .Detach_Tab))
-		intrinsics.objc_send(nil, session_menu, "addItem:", make_menu_item("Close Tab", action_sel, g_menu_target, .Close_Tab))
-		intrinsics.objc_send(nil, session_menu, "addItem:", intrinsics.objc_send(^NSMenuItem, NSMenuItem, "separatorItem"))
-		g_item_clip = make_menu_item("Shared Clipboard", action_sel, g_menu_target, .Toggle_Clipboard)
-		intrinsics.objc_send(nil, session_menu, "addItem:", g_item_clip)
-		insert_top_menu(main_menu, "Session", session_menu, 1)
+	// 1. "Session" menu (insert only if not already present)
+	if intrinsics.objc_send(c.long, main_menu, "indexOfItemWithTitle:", ns_str("Session")) < 0 {
+		session_menu := intrinsics.objc_send(^NSMenu, intrinsics.objc_send(^NSMenu, NSMenu, "alloc"), "initWithTitle:", ns_str("Session"))
+		if session_menu != nil {
+			intrinsics.objc_send(nil, session_menu, "addItem:", make_menu_item("New Tab", action_sel, g_menu_target, .New_Tab))
+			intrinsics.objc_send(nil, session_menu, "addItem:", make_menu_item("New Window", action_sel, g_menu_target, .New_Window))
+			intrinsics.objc_send(nil, session_menu, "addItem:", make_menu_item("Detach Tab to Window", action_sel, g_menu_target, .Detach_Tab))
+			intrinsics.objc_send(nil, session_menu, "addItem:", make_menu_item("Close Tab", action_sel, g_menu_target, .Close_Tab))
+			intrinsics.objc_send(nil, session_menu, "addItem:", intrinsics.objc_send(^NSMenuItem, NSMenuItem, "separatorItem"))
+			g_item_clip = make_menu_item("Shared Clipboard", action_sel, g_menu_target, .Toggle_Clipboard)
+			intrinsics.objc_send(nil, session_menu, "addItem:", g_item_clip)
+			insert_top_menu(main_menu, "Session", session_menu, 1)
+		}
 	}
 
-	// 2. "View" menu
-	view_menu := intrinsics.objc_send(^NSMenu, intrinsics.objc_send(^NSMenu, NSMenu, "alloc"), "initWithTitle:", ns_str("View"))
-	if view_menu != nil {
-		g_item_diag = make_menu_item("Diagnostics Overlay", action_sel, g_menu_target, .Toggle_Diag)
-		intrinsics.objc_send(nil, view_menu, "addItem:", g_item_diag)
-		intrinsics.objc_send(nil, view_menu, "addItem:", intrinsics.objc_send(^NSMenuItem, NSMenuItem, "separatorItem"))
-		g_item_fs = make_menu_item("Fullscreen", action_sel, g_menu_target, .Toggle_Fullscreen)
-		intrinsics.objc_send(nil, view_menu, "addItem:", g_item_fs)
-		g_item_grab = make_menu_item("Keyboard Grab", action_sel, g_menu_target, .Toggle_Grab)
-		intrinsics.objc_send(nil, view_menu, "addItem:", g_item_grab)
-		insert_top_menu(main_menu, "View", view_menu, 2)
+	// 2. "View" menu (insert only if not already present)
+	if intrinsics.objc_send(c.long, main_menu, "indexOfItemWithTitle:", ns_str("View")) < 0 {
+		view_menu := intrinsics.objc_send(^NSMenu, intrinsics.objc_send(^NSMenu, NSMenu, "alloc"), "initWithTitle:", ns_str("View"))
+		if view_menu != nil {
+			g_item_diag = make_menu_item("Diagnostics Overlay", action_sel, g_menu_target, .Toggle_Diag)
+			intrinsics.objc_send(nil, view_menu, "addItem:", g_item_diag)
+			intrinsics.objc_send(nil, view_menu, "addItem:", intrinsics.objc_send(^NSMenuItem, NSMenuItem, "separatorItem"))
+			g_item_fs = make_menu_item("Fullscreen", action_sel, g_menu_target, .Toggle_Fullscreen)
+			intrinsics.objc_send(nil, view_menu, "addItem:", g_item_fs)
+			g_item_grab = make_menu_item("Keyboard Grab", action_sel, g_menu_target, .Toggle_Grab)
+			intrinsics.objc_send(nil, view_menu, "addItem:", g_item_grab)
+			insert_top_menu(main_menu, "View", view_menu, 2)
+		}
 	}
 
 	g_menu_installed = true
