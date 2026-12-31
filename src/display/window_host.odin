@@ -1123,7 +1123,7 @@ window_host_update_banner :: proc(w: ^Window_Host, info: ^Reconnect_Banner_Info,
 
 @(private)
 window_host_compute_fit_rect :: proc(vp_x, vp_y, vp_w, vp_h: f32, rdp_w, rdp_h: int, lock_aspect: bool) -> (x, y, w, h: f32) {
-	if !lock_aspect || rdp_w <= 0 || rdp_h <= 0 || vp_w <= 0 || vp_h <= 0 {
+	if rdp_w <= 0 || rdp_h <= 0 || vp_w <= 0 || vp_h <= 0 {
 		return vp_x, vp_y, vp_w, vp_h
 	}
 	scale := min(vp_w / f32(rdp_w), vp_h / f32(rdp_h))
@@ -1140,9 +1140,11 @@ window_host_sync_aspect_lock :: proc(w: ^Window_Host, rdp_w, rdp_h: int, lock: b
 		return
 	}
 	if !lock || w.fullscreen || rdp_w <= 0 || rdp_h <= 0 {
-		if w.aspect_locked_ratio > 0 {
-			_ = sdl.SetWindowAspectRatio(w.window, 0.0, 0.0)
-			w.aspect_locked_ratio = 0
+		when ODIN_OS != .Darwin {
+			if w.aspect_locked_ratio > 0 {
+				_ = sdl.SetWindowAspectRatio(w.window, 0.0, 0.0)
+				w.aspect_locked_ratio = 0
+			}
 		}
 		return
 	}
@@ -1152,10 +1154,15 @@ window_host_sync_aspect_lock :: proc(w: ^Window_Host, rdp_w, rdp_h: int, lock: b
 		w.win_h = target_h
 		w.tab_bar_dirty = true
 	}
-	win_aspect := f32(w.win_w) / f32(max(target_h, 1))
-	if abs(win_aspect - w.aspect_locked_ratio) > 0.002 {
-		_ = sdl.SetWindowAspectRatio(w.window, win_aspect, win_aspect)
-		w.aspect_locked_ratio = win_aspect
+	// On macOS, SDL_SetWindowAspectRatio calls -[NSWindow setContentAspectRatio:], which zeroes
+	// resizeIncrements and can trigger an AppKit NaN frame crash during live drag resizing.
+	// Post-resize height snapping via SetWindowSize above keeps the window aligned without it.
+	when ODIN_OS != .Darwin {
+		win_aspect := f32(w.win_w) / f32(max(target_h, 1))
+		if abs(win_aspect - w.aspect_locked_ratio) > 0.002 {
+			_ = sdl.SetWindowAspectRatio(w.window, win_aspect, win_aspect)
+			w.aspect_locked_ratio = win_aspect
+		}
 	}
 }
 
