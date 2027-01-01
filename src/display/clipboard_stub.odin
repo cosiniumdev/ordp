@@ -22,3 +22,17 @@ display_get_clipboard_png :: proc(allocator := context.temp_allocator) -> (png: 
 
 display_set_clipboard_png :: proc(png_bytes: []u8) {
 }
+
+// On non-macOS platforms without pasteboard generation counters, clear SDL clipboard text
+// ONLY if it still exactly matches the transferred text we injected.
+display_clear_clipboard_if_unchanged :: proc(expected_change_count: int, expected_text: string = "") -> (cleared: bool, new_change_count: int) {
+	_ = expected_change_count
+	if len(expected_text) == 0 {
+		return false, 0
+	}
+	if cur, ok := display_get_clipboard_text(context.temp_allocator); ok && cur == expected_text {
+		display_set_clipboard_text("")
+		return true, 0
+	}
+	return false, 0
+}

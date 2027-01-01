@@ -179,3 +179,22 @@ display_set_clipboard_png :: proc(png_bytes: []u8) {
 	_ = intrinsics.objc_send(c.long, pb, "clearContents")
 	_ = intrinsics.objc_send(bool, pb, "setData:forType:", data, ns_str("public.png"))
 }
+
+// Clear NSPasteboard ONLY if its changeCount still equals `expected_change_count`.
+// Returns (cleared, new_change_count). Never touches clipboard if user copied something else.
+display_clear_clipboard_if_unchanged :: proc(expected_change_count: int, expected_text: string = "") -> (cleared: bool, new_change_count: int) {
+	_ = expected_text
+	if expected_change_count <= 0 {
+		return false, display_get_clipboard_change_count()
+	}
+	pb := intrinsics.objc_send(^NSPasteboard, NSPasteboard, "generalPasteboard")
+	if pb == nil {
+		return false, 0
+	}
+	cur := int(intrinsics.objc_send(c.long, pb, "changeCount"))
+	if cur != expected_change_count {
+		return false, cur
+	}
+	_ = intrinsics.objc_send(c.long, pb, "clearContents")
+	return true, int(intrinsics.objc_send(c.long, pb, "changeCount"))
+}

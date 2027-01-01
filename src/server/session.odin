@@ -55,8 +55,9 @@ Server_Config :: struct {
 	encoder_mode: Encoder_Mode,
 	vaapi_device: string,
 	crf:          int,
-	no_clipboard: bool,
-	no_audio:     bool,
+	no_clipboard:    bool,
+	clipboard_ttl:   time.Duration,
+	no_audio:        bool,
 	audio_device: string,
 	session_cmd:     string,
 	runtime_dir:     string,
@@ -135,6 +136,24 @@ when ODIN_OS == .Darwin {
 		x11:       X11_Backend,
 		xclip:     X11_Clipboard,
 		audio_cap: Audio_Capture,
+	}
+}
+
+@(private)
+session_autorelease_push :: proc() -> rawptr {
+	when ODIN_OS == .Darwin {
+		return macos_autorelease_push()
+	} else {
+		return nil
+	}
+}
+
+@(private)
+session_autorelease_pop :: proc(pool: rawptr) {
+	when ODIN_OS == .Darwin {
+		macos_autorelease_pop(pool)
+	} else {
+		_ = pool
 	}
 }
 
@@ -1424,12 +1443,15 @@ handle_client_connection :: proc(
 	tls.transport_set_blocking(&s.tr, false)
 	start_time := time.now()
 	last_frame_time := start_time
+	last_clip_ttl_check := time.tick_now()
 	read_scratch: [8192]u8
 	pcm_chunk := make([dynamic]u8, 0, 4096)
 	defer delete(pcm_chunk)
 
 	for s.running {
 		free_all(context.temp_allocator)
+		tick_pool := session_autorelease_push()
+		defer session_autorelease_pop(tick_pool)
 
 		// Detect WM logout, `--destroy-session`, or another client reattaching to this session.
 		when ODIN_OS == .Darwin {
@@ -1559,6 +1581,27 @@ handle_client_connection :: proc(
 						fmt.printf("[ordpd] clipboard X11 -> client (%d bytes)\n", len(new_x11_text))
 					}
 				}
+			}
+		}
+
+		// Expire transferred clipboard memory, staged temp files, and untouched OS pasteboard copy after TTL.
+		if !cfg.no_clipboard && cfg.clipboard_ttl > 0 && time.tick_since(last_clip_ttl_check) >= time.Second {
+			last_clip_ttl_check = time.tick_now()
+			clr_loc, clr_rem := cliprdr.server_expire_if_needed(&s.clip_srv, cfg.clipboard_ttl)
+			if clr_rem {
+				os_cleared := false
+				when ODIN_OS == .Darwin {
+					if s.use_mac {
+						os_cleared = macos_clipboard_clear_if_injected(&s.mac)
+					}
+				} else {
+					if s.use_x11 && s.xclip.active {
+						os_cleared = x11_clipboard_clear_if_owned(&s.xclip)
+					}
+				}
+				fmt.printf("[ordpd] %s: clipboard TTL expired; cleared staged remote copy (pasteboard_cleared=%v)\n", s.peer_ip, os_cleared)
+			} else if clr_loc && cfg.verbose {
+				fmt.printf("[ordpd] %s: clipboard TTL expired; wiped cached local clipboard buffer\n", s.peer_ip)
 			}
 		}
 

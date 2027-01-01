@@ -556,7 +556,9 @@ MacOS_Backend :: struct {
 	mod_flags:       CGEventFlags,
 
 	// NSPasteboard change tracking
-	last_pb_change:  c.long,
+	last_pb_change:     c.long,
+	injected_pb_change: c.long,
+	has_injected_pb:    bool,
 
 	// IOKit PreventUserIdleDisplaySleep assertion held for active session lifetime
 	pm_assertion_id:  IOPMAssertionID,
@@ -734,6 +736,8 @@ macos_audio_ingest_abl :: proc "contextless" (
 ordp_sc_did_output_sample :: proc "c" (self: objc.id, _cmd: objc.SEL, stream: rawptr, sample_buf: rawptr, output_type: c.long) {
 	_ = self
 	_ = _cmd
+	pool := objc_autoreleasePoolPush()
+	defer objc_autoreleasePoolPop(pool)
 	if sample_buf == nil || CMSampleBufferIsValid(sample_buf) == 0 {
 		return
 	}
@@ -1958,6 +1962,16 @@ macos_pasteboard_read_png :: proc(pb: ^Mac_NSPasteboard, allocator: mem.Allocato
 	return slice.clone(src, allocator), true
 }
 
+// Per-tick autorelease pool helpers for background session worker threads
+// (prevents CGEventPost / VideoToolbox / CoreFoundation autoreleased CFData from accumulating).
+macos_autorelease_push :: proc() -> rawptr {
+	return objc_autoreleasePoolPush()
+}
+
+macos_autorelease_pop :: proc(pool: rawptr) {
+	objc_autoreleasePoolPop(pool)
+}
+
 // Drain wake pipe notifications, check stream/display health, and poll NSPasteboard for local clipboard changes.
 macos_poll_events :: proc(b: ^MacOS_Backend, allocator := context.temp_allocator) -> (frame_dirty: bool, needs_reopen: bool, clip: Mac_Clip_Change) {
 	if b == nil || !b.active {
@@ -2073,7 +2087,10 @@ macos_clipboard_set_text :: proc(b: ^MacOS_Backend, text: string) {
 	_ = intrinsics.objc_send(c.long, pb, "clearContents")
 	c_text := strings.clone_to_cstring(text, context.temp_allocator)
 	_ = intrinsics.objc_send(u8, pb, "setString:forType:", mac_ns_str(c_text), NSPasteboardTypeString)
-	b.last_pb_change = intrinsics.objc_send(c.long, pb, "changeCount")
+	cc := intrinsics.objc_send(c.long, pb, "changeCount")
+	b.last_pb_change = cc
+	b.injected_pb_change = cc
+	b.has_injected_pb = true
 }
 
 macos_clipboard_set_files :: proc(b: ^MacOS_Backend, paths: []string) {
@@ -2106,7 +2123,10 @@ macos_clipboard_set_files :: proc(b: ^MacOS_Backend, paths: []string) {
 	}
 	_ = intrinsics.objc_send(c.long, pb, "clearContents")
 	_ = intrinsics.objc_send(bool, pb, "writeObjects:", arr)
-	b.last_pb_change = intrinsics.objc_send(c.long, pb, "changeCount")
+	cc := intrinsics.objc_send(c.long, pb, "changeCount")
+	b.last_pb_change = cc
+	b.injected_pb_change = cc
+	b.has_injected_pb = true
 }
 
 macos_clipboard_set_png :: proc(b: ^MacOS_Backend, png_bytes: []u8) {
@@ -2126,7 +2146,33 @@ macos_clipboard_set_png :: proc(b: ^MacOS_Backend, png_bytes: []u8) {
 	}
 	_ = intrinsics.objc_send(c.long, pb, "clearContents")
 	_ = intrinsics.objc_send(bool, pb, "setData:forType:", data, mac_ns_str("public.png"))
+	cc := intrinsics.objc_send(c.long, pb, "changeCount")
+	b.last_pb_change = cc
+	b.injected_pb_change = cc
+	b.has_injected_pb = true
+}
+
+// Clear NSPasteboard ONLY if its changeCount still matches the copy ordpd injected from
+// the RDP client; if the user copied anything else locally, leave NSPasteboard untouched.
+macos_clipboard_clear_if_injected :: proc(b: ^MacOS_Backend) -> bool {
+	if b == nil || !b.active || !b.has_injected_pb {
+		return false
+	}
+	b.has_injected_pb = false
+	pool := objc_autoreleasePoolPush()
+	defer objc_autoreleasePoolPop(pool)
+
+	pb := intrinsics.objc_send(^Mac_NSPasteboard, Mac_NSPasteboard, "generalPasteboard")
+	if pb == nil {
+		return false
+	}
+	cur_cc := intrinsics.objc_send(c.long, pb, "changeCount")
+	if cur_cc != b.injected_pb_change {
+		return false
+	}
+	_ = intrinsics.objc_send(c.long, pb, "clearContents")
 	b.last_pb_change = intrinsics.objc_send(c.long, pb, "changeCount")
+	return true
 }
 
 // ============================================================================

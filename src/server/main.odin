@@ -9,6 +9,7 @@ import "core:sync"
 import "core:sys/posix"
 import "core:thread"
 import "../auth"
+import "../cliprdr"
 import "../tls"
 
 // ordpd — Cleanroom Odin RDP Server (Linux & FreeBSD).
@@ -56,6 +57,7 @@ print_usage :: proc() {
 	fmt.println("  --allow-root-login             Allow root RDP logins when running as system daemon")
 	fmt.println("  --proxy <host:port>            Run in PQ-TLS proxy mode forwarding to <host:port>")
 	fmt.println("  --virtual-display [WxH]        Create a macOS virtual HiDPI display (default: 3840x2160)")
+	fmt.println("  --clipboard-ttl <dur>          Auto-clear transferred clipboard after TTL (default: 10m; 0 disables)")
 	fmt.println("  --once                         Serve a single client connection then exit")
 	fmt.println("  -v, --verbose                  Enable verbose protocol logging")
 	fmt.println("  -h, --help                     Show this help")
@@ -166,8 +168,9 @@ main :: proc() {
 		auth_mode    = .Both,
 		backend      = .Auto,
 		encoder_mode = .Auto,
-		crf          = 24,
-		runtime_dir  = init_runtime_dir,
+		crf           = 24,
+		clipboard_ttl = cliprdr.DEFAULT_CLIPBOARD_TTL,
+		runtime_dir   = init_runtime_dir,
 	}
 	defer {
 		delete(cfg.cert_path)
@@ -216,6 +219,18 @@ main :: proc() {
 			proxy_mode = true
 		case "--no-clipboard":
 			cfg.no_clipboard = true
+		case "--clipboard-ttl":
+			if i + 1 >= len(args) {
+				fmt.eprintln("[ordpd] --clipboard-ttl requires a duration (e.g. 10m, 300s, 0)")
+				os.exit(1)
+			}
+			i += 1
+			ttl, tok := cliprdr.parse_ttl_duration(args[i])
+			if !tok {
+				fmt.eprintf("[ordpd] invalid --clipboard-ttl: %s (expected e.g. 10m, 300s, 0)\n", args[i])
+				os.exit(1)
+			}
+			cfg.clipboard_ttl = ttl
 		case "--no-audio":
 			cfg.no_audio = true
 		case "--audio-device":

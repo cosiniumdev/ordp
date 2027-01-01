@@ -294,9 +294,12 @@ Session :: struct {
 	snap_dirty:       bool,
 	ui_snap:          Session_Snapshot,
 	ui_frames_applied: u32,
-	ui_sent_active:   bool,
-	ui_sent_focused:  bool,
-	ui_sent_valid:    bool,
+	ui_sent_active:     bool,
+	ui_sent_focused:    bool,
+	ui_sent_valid:      bool,
+	clipboard_ttl:      time.Duration,
+	injected_pb_change: int,
+	injected_clip_text: string,
 }
 
 Client_Window :: struct {
@@ -313,6 +316,7 @@ App :: struct {
 	font_loaded:          bool,
 	audio_subsystem_ok:   bool,
 	audio_inited:         bool,
+	clipboard_ttl:        time.Duration,
 	last_pb_change_count: int,
 	windows:              [dynamic]^Client_Window,
 	focused_window:       ^Client_Window,
@@ -1392,7 +1396,7 @@ app_open_interactive_connection :: proc(
 		}
 
 		session_init_display(s, dest_win, true)
-		session_start_worker(s, app.audio_subsystem_ok, true, app.focused_window == nil || app.focused_window == dest_win)
+		session_start_worker(s, app.audio_subsystem_ok, true, app.focused_window == nil || app.focused_window == dest_win, app.clipboard_ttl)
 		append(&dest_win.tabs, s)
 		client_window_set_active_tab(app, dest_win, len(dest_win.tabs) - 1)
 		return true
@@ -1418,6 +1422,7 @@ print_usage :: proc() {
 	fmt.println("      --mic                     Attach RDP microphone redirection (starts muted)")
 	fmt.println("      --drive [name=]/path      Share a local folder as an RDP drive (repeatable, max 8)")
 	fmt.println("      --no-clipboard            Start with shared clipboard blocked (toggle live with Ctrl+Alt+C)")
+	fmt.println("      --clipboard-ttl <dur>     Auto-clear transferred clipboard after TTL (default: 10m; 0 disables)")
 	fmt.println("      --no-hidpi                Disable Retina/HiDPI remote scaling (render 1x logical size)")
 	fmt.println("      --hidpi                   Enable Retina/HiDPI remote scaling (overrides saved profile)")
 	fmt.println("      --pq-tunnel               Wrap RDP inside an outer PQ-TLS 1.3 tunnel (for ordpd Windows proxy)")
@@ -1494,6 +1499,7 @@ main :: proc() {
 	cli_drives := make([dynamic]config.Shared_Drive, 0, config.MAX_SHARED_DRIVES, context.temp_allocator)
 	no_clipboard_set := false
 	no_clipboard_flag := false
+	clipboard_ttl := cliprdr.DEFAULT_CLIPBOARD_TTL
 	no_hidpi_set := false
 	no_hidpi_flag := false
 	pq_tunnel_set := false
@@ -1539,6 +1545,26 @@ main :: proc() {
 		} else if arg == "--no-clipboard" {
 			no_clipboard_set = true
 			no_clipboard_flag = true
+		} else if arg == "--clipboard-ttl" {
+			if i + 1 >= len(os.args) {
+				fmt.eprintln("[ordp] missing value after --clipboard-ttl")
+				os.exit(1)
+			}
+			i += 1
+			ttl, tok := cliprdr.parse_ttl_duration(os.args[i])
+			if !tok {
+				fmt.eprintf("[ordp] invalid --clipboard-ttl: %s (expected e.g. 10m, 300s, 0)\n", os.args[i])
+				os.exit(1)
+			}
+			clipboard_ttl = ttl
+		} else if strings.has_prefix(arg, "--clipboard-ttl=") {
+			spec := arg[len("--clipboard-ttl="):]
+			ttl, tok := cliprdr.parse_ttl_duration(spec)
+			if !tok {
+				fmt.eprintf("[ordp] invalid --clipboard-ttl: %s (expected e.g. 10m, 300s, 0)\n", spec)
+				os.exit(1)
+			}
+			clipboard_ttl = ttl
 		} else if arg == "--no-hidpi" {
 			no_hidpi_set = true
 			no_hidpi_flag = true
@@ -1617,10 +1643,11 @@ main :: proc() {
 	}
 
 	app := App {
-		store   = config.store_init(),
-		windows = make([dynamic]^Client_Window, 0, 4),
-		verbose = verbose,
-		running = true,
+		store         = config.store_init(),
+		windows       = make([dynamic]^Client_Window, 0, 4),
+		clipboard_ttl = clipboard_ttl,
+		verbose       = verbose,
+		running       = true,
 	}
 	_ = config.store_load(&app.store)
 	defer {
@@ -1768,7 +1795,7 @@ main :: proc() {
 		}
 		app_ensure_audio_init(&app, !s.no_audio || s.mic_attached)
 		session_init_display(s, cw, true)
-		session_start_worker(s, app.audio_subsystem_ok, true, true)
+		session_start_worker(s, app.audio_subsystem_ok, true, true, app.clipboard_ttl)
 		append(&cw.tabs, s)
 		client_window_set_active_tab(&app, cw, 0)
 	}

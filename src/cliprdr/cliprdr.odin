@@ -3,7 +3,9 @@ package cliprdr
 import "core:fmt"
 import "core:mem"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
+import "core:time"
 import "core:unicode/utf16"
 import "core:unicode/utf8"
 import "../dvc"
@@ -12,6 +14,57 @@ import "../wire"
 // MS-RDPECLIP: Remote Desktop Protocol Clipboard Virtual Channel Extension (static channel "cliprdr").
 
 CHANNEL_NAME :: "cliprdr"
+DEFAULT_CLIPBOARD_TTL :: 10 * time.Minute
+
+// Parse a clipboard TTL string such as "10m", "600s", "600", "1h", "0", or "off".
+// Bare integers are interpreted as seconds. Returns (0, true) to disable expiry.
+parse_ttl_duration :: proc(raw: string) -> (d: time.Duration, ok: bool) {
+	s := strings.trim_space(raw)
+	if len(s) == 0 {
+		return 0, false
+	}
+	if strings.equal_fold(s, "0") || strings.equal_fold(s, "off") || strings.equal_fold(s, "none") || strings.equal_fold(s, "disabled") {
+		return 0, true
+	}
+	mult := time.Second
+	num_str := s
+	last := s[len(s) - 1]
+	if last == 's' || last == 'S' {
+		mult = time.Second
+		num_str = s[:len(s) - 1]
+	} else if last == 'm' || last == 'M' {
+		mult = time.Minute
+		num_str = s[:len(s) - 1]
+	} else if last == 'h' || last == 'H' {
+		mult = time.Hour
+		num_str = s[:len(s) - 1]
+	}
+	val, v_ok := strconv.parse_int(num_str)
+	if !v_ok || val < 0 {
+		return 0, false
+	}
+	return time.Duration(val) * mult, true
+}
+
+@(private)
+wipe_and_delete_string :: proc(dst: ^string, allocator: mem.Allocator) {
+	if len(dst^) > 0 {
+		mem.zero_slice(transmute([]u8)dst^)
+		delete(dst^, allocator)
+		dst^ = ""
+	}
+}
+
+@(private)
+wipe_and_delete_bytes :: proc(dst: ^[]u8, allocator: mem.Allocator) {
+	if len(dst^) > 0 {
+		mem.zero_slice(dst^)
+	}
+	if dst^ != nil {
+		delete(dst^, allocator)
+		dst^ = nil
+	}
+}
 
 // CLIPRDR_HEADER.msgType
 CB_MONITOR_READY         :: u16(0x0001)
@@ -420,7 +473,8 @@ Client :: struct {
 	local_text:             string,
 	local_png:              []u8,
 	local_files:            [dynamic]Clip_File_Entry,
-	// Remote file download staging state (Windows -> macOS/Linux)
+	local_set_at:           time.Tick,
+	// Remote file download staging state (Windows/macOS -> local)
 	remote_staging_dir:     string,
 	remote_staging_seq:     u32,
 	remote_files:           [dynamic]Clip_File_Entry,
@@ -431,6 +485,8 @@ Client :: struct {
 	remote_dl_expect_size:  bool,
 	remote_dl_stream_id:    u32,
 	remote_dl_total_bytes:  u64,
+	remote_has_copy:        bool,
+	remote_set_at:          time.Tick,
 	// Echo suppression: ignore SDL CLIPBOARDUPDATE matching what we just pulled from the server
 	// or what we already announced to the server.
 	last_remote_text:       string,
@@ -472,45 +528,79 @@ client_clear_remote_dl :: proc(cl: ^Client) {
 	cl.remote_dl_total_bytes = 0
 }
 
+@(private)
+client_remove_staging_dir :: proc(cl: ^Client) {
+	if len(cl.remote_staging_dir) > 0 {
+		clip_fs_remove_all(cl.remote_staging_dir)
+		delete(cl.remote_staging_dir, cl.allocator)
+		cl.remote_staging_dir = ""
+	}
+}
+
+@(private)
+client_wipe_local :: proc(cl: ^Client) {
+	cl.local_kind = .None
+	cl.local_set_at = {}
+	wipe_and_delete_string(&cl.local_text, cl.allocator)
+	wipe_and_delete_string(&cl.last_announced_text, cl.allocator)
+	wipe_and_delete_bytes(&cl.local_png, cl.allocator)
+	client_clear_local_files(cl)
+}
+
+// Expire transferred clipboard memory & temp staging files once `ttl` has elapsed.
+// Returns (cleared_local, cleared_remote); callers should clear the OS pasteboard ONLY
+// when `cleared_remote` is true AND the OS pasteboard still holds the transferred copy.
+client_expire_if_needed :: proc(cl: ^Client, ttl: time.Duration, now := time.Tick{}) -> (cleared_local, cleared_remote: bool) {
+	if cl == nil || ttl <= 0 {
+		return false, false
+	}
+	cur := now if now._nsec != 0 else time.tick_now()
+	if cl.local_kind != .None && cl.local_set_at._nsec != 0 && time.tick_diff(cl.local_set_at, cur) >= ttl {
+		client_wipe_local(cl)
+		cleared_local = true
+	}
+	if cl.remote_has_copy && !cl.remote_dl_active && cl.remote_set_at._nsec != 0 && time.tick_diff(cl.remote_set_at, cur) >= ttl {
+		client_clear_remote_dl(cl)
+		client_remove_staging_dir(cl)
+		wipe_and_delete_string(&cl.last_remote_text, cl.allocator)
+		cl.remote_has_copy = false
+		cl.remote_set_at = {}
+		cleared_remote = true
+	}
+	return cleared_local, cleared_remote
+}
+
 // Toggle client-side shared clipboard blocking without stopping or re-negotiating the RDP channel.
 client_set_enabled :: proc(cl: ^Client, enabled: bool) {
 	cl.enabled = enabled
 	if !enabled {
 		cl.has_pending_request = false
 		cl.pending_kind = .None
-		cl.local_kind = .None
-		replace_string(&cl.local_text, "", cl.allocator)
-		replace_string(&cl.last_announced_text, "", cl.allocator)
-		replace_string(&cl.last_remote_text, "", cl.allocator)
-		if cl.local_png != nil {
-			delete(cl.local_png, cl.allocator)
-			cl.local_png = nil
-		}
-		client_clear_local_files(cl)
+		client_wipe_local(cl)
+		wipe_and_delete_string(&cl.last_remote_text, cl.allocator)
 		client_clear_remote_dl(cl)
+		client_remove_staging_dir(cl)
+		cl.remote_has_copy = false
+		cl.remote_set_at = {}
 	}
 }
 
 client_destroy :: proc(cl: ^Client) {
-	client_clear_local_files(cl)
+	client_wipe_local(cl)
 	client_clear_remote_dl(cl)
+	client_remove_staging_dir(cl)
 	delete(cl.local_files)
 	delete(cl.remote_files)
-	if cl.local_png != nil {
-		delete(cl.local_png, cl.allocator)
-		cl.local_png = nil
-	}
-	delete(cl.remote_staging_dir, cl.allocator)
 	dvc.svc_reassembler_destroy(&cl.svc)
-	delete(cl.local_text, cl.allocator)
-	delete(cl.last_remote_text, cl.allocator)
-	delete(cl.last_announced_text, cl.allocator)
+	wipe_and_delete_string(&cl.last_remote_text, cl.allocator)
 }
 
 @(private)
 replace_string :: proc(dst: ^string, src: string, allocator: mem.Allocator) {
-	delete(dst^, allocator)
-	dst^ = strings.clone(src, allocator)
+	wipe_and_delete_string(dst, allocator)
+	if len(src) > 0 {
+		dst^ = strings.clone(src, allocator)
+	}
 }
 
 // Feed one raw MCS SendDataIndication payload from the `cliprdr` static virtual channel.
@@ -549,6 +639,7 @@ client_process_svc :: proc(
 		append(&res.outgoing_pdus, encode_capabilities(cl.use_long_names, allocator))
 		if cl.enabled && len(current_local_text) > 0 {
 			cl.local_kind = .Text
+			cl.local_set_at = time.tick_now()
 			replace_string(&cl.local_text, current_local_text, cl.allocator)
 			replace_string(&cl.last_announced_text, current_local_text, cl.allocator)
 			fmts := [2]u32{CF_UNICODETEXT, CF_TEXT}
@@ -566,8 +657,8 @@ client_process_svc :: proc(
 		}
 
 	case CB_FORMAT_LIST:
-		// Server took clipboard ownership; clear our announced markers & any in-progress file download.
-		replace_string(&cl.last_announced_text, "", cl.allocator)
+		// Server took clipboard ownership; drop our stale cached outbound copy & any in-progress download.
+		client_wipe_local(cl)
 		client_clear_remote_dl(cl)
 		append(&res.outgoing_pdus, encode_format_list_response(true, allocator))
 		if !cl.enabled {
@@ -652,23 +743,31 @@ client_process_svc :: proc(
 			case .Text_Unicode:
 				decoded := windows_unicode_to_utf8(p.payload, allocator)
 				replace_string(&cl.last_remote_text, decoded, cl.allocator)
+				cl.remote_has_copy = true
+				cl.remote_set_at = time.tick_now()
 				res.remote_text = decoded
 				res.has_remote_text = true
 
 			case .Text_Ansi:
 				decoded := windows_ansi_to_utf8(p.payload, allocator)
 				replace_string(&cl.last_remote_text, decoded, cl.allocator)
+				cl.remote_has_copy = true
+				cl.remote_set_at = time.tick_now()
 				res.remote_text = decoded
 				res.has_remote_text = true
 
 			case .Image_PNG:
 				if len(p.payload) > 8 {
+					cl.remote_has_copy = true
+					cl.remote_set_at = time.tick_now()
 					res.remote_png = slice.clone(p.payload, allocator)
 					res.has_remote_png = true
 				}
 
 			case .Image_DIB:
 				if png, ok := dib_to_png(p.payload, allocator); ok {
+					cl.remote_has_copy = true
+					cl.remote_set_at = time.tick_now()
 					res.remote_png = png
 					res.has_remote_png = true
 				}
@@ -742,6 +841,8 @@ client_finish_remote_file_download :: proc(cl: ^Client, res: ^Process_Result, al
 		}
 	}
 	if len(top) > 0 {
+		cl.remote_has_copy = true
+		cl.remote_set_at = time.tick_now()
 		res.remote_files = top[:]
 		res.has_remote_files = true
 	} else {
@@ -784,9 +885,9 @@ client_start_remote_file_download :: proc(cl: ^Client, fgdw_raw: []u8, res: ^Pro
 		delete(entries)
 		return
 	}
+	client_remove_staging_dir(cl)
 	cl.remote_staging_seq += 1
 	stage_dir := fmt.aprintf("/tmp/ordp-clip-%d-%d", clip_fs_pid(), cl.remote_staging_seq, allocator = cl.allocator)
-	delete(cl.remote_staging_dir, cl.allocator)
 	cl.remote_staging_dir = stage_dir
 	clip_fs_mkdir_all(stage_dir)
 
@@ -888,7 +989,9 @@ client_notify_local_text :: proc(
 		return nil, false
 	}
 	replace_string(&cl.last_remote_text, "", cl.allocator)
+	client_wipe_local(cl)
 	cl.local_kind = .Text
+	cl.local_set_at = time.tick_now()
 	replace_string(&cl.local_text, text, cl.allocator)
 	replace_string(&cl.last_announced_text, text, cl.allocator)
 	fmts := [2]u32{CF_UNICODETEXT, CF_TEXT}
@@ -905,12 +1008,10 @@ client_notify_local_png :: proc(
 		return nil, false
 	}
 	replace_string(&cl.last_remote_text, "", cl.allocator)
-	replace_string(&cl.last_announced_text, "", cl.allocator)
-	if cl.local_png != nil {
-		delete(cl.local_png, cl.allocator)
-	}
+	client_wipe_local(cl)
 	cl.local_png = slice.clone(png_bytes, cl.allocator)
 	cl.local_kind = .Image_PNG
+	cl.local_set_at = time.tick_now()
 	entries := [2]Format_Entry{
 		{id = CF_LOCAL_PNG, name = "PNG"},
 		{id = CF_DIB, name = ""},
@@ -928,18 +1029,18 @@ client_notify_local_files :: proc(
 		return nil, false
 	}
 	replace_string(&cl.last_remote_text, "", cl.allocator)
-	replace_string(&cl.last_announced_text, "", cl.allocator)
-	client_clear_local_files(cl)
 	expanded := clip_expand_local_paths(paths, cl.allocator)
 	if len(expanded) == 0 {
 		delete(expanded)
 		return nil, false
 	}
+	client_wipe_local(cl)
 	for e in expanded {
 		append(&cl.local_files, e)
 	}
 	delete(expanded)
 	cl.local_kind = .Files
+	cl.local_set_at = time.tick_now()
 	entries := [1]Format_Entry{
 		{id = CF_LOCAL_FGDW, name = "FileGroupDescriptorW"},
 	}

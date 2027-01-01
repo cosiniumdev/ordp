@@ -6,6 +6,7 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import "../dvc"
 import "../wire"
 
@@ -427,4 +428,80 @@ test_cliprdr_server_client_bidirectional_files_and_png :: proc(t: ^testing.T) {
 	delete(sf4)
 	delete(cf4)
 	testing.expect(t, slice.equal(got_cli_png, sample_png[:]))
+}
+
+@(test)
+test_clipboard_ttl_parse_and_expiry :: proc(t: ^testing.T) {
+	// 1. Duration parser
+	d, ok := parse_ttl_duration("10m")
+	testing.expect(t, ok)
+	testing.expect_value(t, d, 10 * time.Minute)
+
+	d, ok = parse_ttl_duration("300s")
+	testing.expect(t, ok)
+	testing.expect_value(t, d, 300 * time.Second)
+
+	d, ok = parse_ttl_duration("600")
+	testing.expect(t, ok)
+	testing.expect_value(t, d, 600 * time.Second)
+
+	d, ok = parse_ttl_duration("1h")
+	testing.expect(t, ok)
+	testing.expect_value(t, d, time.Hour)
+
+	d, ok = parse_ttl_duration("0")
+	testing.expect(t, ok)
+	testing.expect_value(t, d, time.Duration(0))
+
+	d, ok = parse_ttl_duration("off")
+	testing.expect(t, ok)
+	testing.expect_value(t, d, time.Duration(0))
+
+	_, bad := parse_ttl_duration("abc")
+	testing.expect(t, !bad)
+
+	// 2. Server & Client TTL expiry wipes cached local copies & removes staged remote dirs.
+	srv := server_init()
+	defer server_destroy(&srv)
+	cl := client_init()
+	defer client_destroy(&cl)
+
+	_ = server_announce_local_text(&srv, "secret-token-123", context.temp_allocator)
+	testing.expect_value(t, srv.local_kind, Local_Clip_Kind.Text)
+	testing.expect_value(t, srv.local_text, "secret-token-123")
+
+	// Before TTL: nothing expires.
+	before := time.tick_add(srv.local_set_at, 5 * time.Minute)
+	cl_loc, cl_rem := server_expire_if_needed(&srv, 10 * time.Minute, before)
+	testing.expect(t, !cl_loc && !cl_rem)
+	testing.expect_value(t, srv.local_text, "secret-token-123")
+
+	// After TTL: cached local copy is wiped & cleared.
+	after := time.tick_add(srv.local_set_at, 10 * time.Minute + time.Second)
+	cl_loc, cl_rem = server_expire_if_needed(&srv, 10 * time.Minute, after)
+	testing.expect(t, cl_loc && !cl_rem)
+	testing.expect_value(t, srv.local_kind, Local_Clip_Kind.None)
+	testing.expect_value(t, len(srv.local_text), 0)
+
+	// Verify remote staged copy expiry cleans up /tmp staging dir too.
+	stage := fmt.tprintf("/tmp/ordpd-clip-ttl-test-%d", os.get_pid())
+	_ = os.make_directory_all(stage)
+	_ = os.write_entire_file(fmt.tprintf("%s/tmp.txt", stage), transmute([]u8)string("hi"))
+	srv.remote_staging_dir = strings.clone(stage)
+	srv.remote_has_copy = true
+	srv.remote_set_at = time.tick_now()
+
+	cl_loc, cl_rem = server_expire_if_needed(&srv, 10 * time.Minute, time.tick_add(srv.remote_set_at, 11 * time.Minute))
+	testing.expect(t, !cl_loc && cl_rem)
+	testing.expect_value(t, len(srv.remote_staging_dir), 0)
+	testing.expect(t, !os.exists(stage))
+
+	// Client-side local + remote expiry.
+	cl.ready = true
+	_, _ = client_notify_local_text(&cl, "client-secret", context.temp_allocator)
+	testing.expect_value(t, cl.local_kind, Local_Clip_Kind.Text)
+	c_loc, c_rem := client_expire_if_needed(&cl, 10 * time.Minute, time.tick_add(cl.local_set_at, 10 * time.Minute))
+	testing.expect(t, c_loc && !c_rem)
+	testing.expect_value(t, cl.local_kind, Local_Clip_Kind.None)
+	testing.expect_value(t, len(cl.local_text), 0)
 }

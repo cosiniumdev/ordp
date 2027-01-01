@@ -5,6 +5,7 @@ import "core:mem"
 import "core:slice"
 import "core:strings"
 import "core:sync"
+import "core:time"
 import "../wire"
 
 // MS-RDPECLIP Server-Side PDU Encoders & State Machine.
@@ -57,6 +58,7 @@ Server :: struct {
 	local_text:            string,
 	local_png:             []u8,
 	local_files:           [dynamic]Clip_File_Entry,
+	local_set_at:          time.Tick,
 	// Incoming client -> server file transfer staging state.
 	remote_staging_dir:    string,
 	remote_files:          [dynamic]Clip_File_Entry,
@@ -67,6 +69,8 @@ Server :: struct {
 	remote_dl_expect_size: bool,
 	remote_dl_stream_id:   u32,
 	remote_dl_total_bytes: u64,
+	remote_has_copy:       bool,
+	remote_set_at:         time.Tick,
 	allocator:             mem.Allocator,
 }
 
@@ -112,21 +116,46 @@ server_remove_staging_dir :: proc(s: ^Server) {
 	}
 }
 
+@(private)
+server_wipe_local :: proc(s: ^Server) {
+	s.local_kind = .None
+	s.local_set_at = {}
+	wipe_and_delete_string(&s.local_text, s.allocator)
+	wipe_and_delete_bytes(&s.local_png, s.allocator)
+	server_clear_local_files(s)
+}
+
+// Expire transferred clipboard memory & staged files after `ttl`.
+// Returns (cleared_local, cleared_remote); callers should clear the OS pasteboard ONLY
+// when `cleared_remote` is true AND the OS pasteboard still holds the copy we injected.
+server_expire_if_needed :: proc(s: ^Server, ttl: time.Duration, now := time.Tick{}) -> (cleared_local, cleared_remote: bool) {
+	if s == nil || ttl <= 0 {
+		return false, false
+	}
+	cur := now if now._nsec != 0 else time.tick_now()
+	if s.local_kind != .None && s.local_set_at._nsec != 0 && time.tick_diff(s.local_set_at, cur) >= ttl {
+		server_wipe_local(s)
+		cleared_local = true
+	}
+	if s.remote_has_copy && !s.remote_dl_active && s.remote_set_at._nsec != 0 && time.tick_diff(s.remote_set_at, cur) >= ttl {
+		server_clear_remote_dl(s)
+		server_remove_staging_dir(s)
+		s.remote_has_copy = false
+		s.remote_set_at = {}
+		cleared_remote = true
+	}
+	return cleared_local, cleared_remote
+}
+
 server_destroy :: proc(s: ^Server) {
 	if s == nil {
 		return
 	}
-	server_clear_local_files(s)
+	server_wipe_local(s)
 	server_clear_remote_dl(s)
 	server_remove_staging_dir(s)
 	delete(s.local_files)
 	delete(s.remote_files)
-	if s.local_png != nil {
-		delete(s.local_png, s.allocator)
-		s.local_png = nil
-	}
-	delete(s.local_text, s.allocator)
-	s.local_text = ""
 }
 
 // Initial handshake PDUs sent by server once the `cliprdr` static channel is active:
@@ -141,14 +170,10 @@ server_start_pdus :: proc(s: ^Server, allocator := context.temp_allocator) -> [d
 
 // Update local clipboard text and return CB_FORMAT_LIST PDU to announce to the RDP client.
 server_announce_local_text :: proc(s: ^Server, text: string, allocator := context.temp_allocator) -> []u8 {
-	server_clear_local_files(s)
-	if s.local_png != nil {
-		delete(s.local_png, s.allocator)
-		s.local_png = nil
-	}
-	delete(s.local_text, s.allocator)
+	server_wipe_local(s)
 	s.local_text = strings.clone(text, s.allocator)
 	s.local_kind = .Text
+	s.local_set_at = time.tick_now()
 	fmts := [2]u32{CF_UNICODETEXT, CF_TEXT}
 	return encode_format_list(fmts[:], s.use_long_names, allocator)
 }
@@ -162,14 +187,10 @@ server_announce_local_png :: proc(
 	if len(png_bytes) == 0 {
 		return nil, false
 	}
-	server_clear_local_files(s)
-	delete(s.local_text, s.allocator)
-	s.local_text = ""
-	if s.local_png != nil {
-		delete(s.local_png, s.allocator)
-	}
+	server_wipe_local(s)
 	s.local_png = slice.clone(png_bytes, s.allocator)
 	s.local_kind = .Image_PNG
+	s.local_set_at = time.tick_now()
 	entries := [2]Format_Entry{
 		{id = CF_LOCAL_PNG, name = "PNG"},
 		{id = CF_DIB, name = ""},
@@ -191,18 +212,13 @@ server_announce_local_files :: proc(
 		delete(expanded)
 		return nil, false
 	}
-	server_clear_local_files(s)
-	delete(s.local_text, s.allocator)
-	s.local_text = ""
-	if s.local_png != nil {
-		delete(s.local_png, s.allocator)
-		s.local_png = nil
-	}
+	server_wipe_local(s)
 	for e in expanded {
 		append(&s.local_files, e)
 	}
 	delete(expanded)
 	s.local_kind = .Files
+	s.local_set_at = time.tick_now()
 	entries := [1]Format_Entry{
 		{id = CF_LOCAL_FGDW, name = "FileGroupDescriptorW"},
 	}
@@ -229,6 +245,8 @@ server_process_pdu :: proc(
 		}
 
 	case CB_FORMAT_LIST:
+		// Client took clipboard ownership; drop any stale server-local cached copy.
+		server_wipe_local(s)
 		server_clear_remote_dl(s)
 		ascii := (p.msg_flags & CB_ASCII_NAMES) != 0
 		scan := scan_format_list(p.payload, s.use_long_names, ascii)
@@ -297,22 +315,30 @@ server_process_pdu :: proc(
 			switch req_kind {
 			case .Text_Unicode:
 				if len(p.payload) <= 4 * 1024 * 1024 {
+					s.remote_has_copy = true
+					s.remote_set_at = time.tick_now()
 					res.remote_text = windows_unicode_to_utf8(p.payload, allocator)
 					res.has_remote_text = true
 				}
 			case .Text_Ansi:
 				if len(p.payload) <= 4 * 1024 * 1024 {
+					s.remote_has_copy = true
+					s.remote_set_at = time.tick_now()
 					res.remote_text = windows_ansi_to_utf8(p.payload, allocator)
 					res.has_remote_text = true
 				}
 			case .Image_PNG:
 				if len(p.payload) > 8 && len(p.payload) <= 16 * 1024 * 1024 {
+					s.remote_has_copy = true
+					s.remote_set_at = time.tick_now()
 					res.remote_png = slice.clone(p.payload, allocator)
 					res.has_remote_png = true
 				}
 			case .Image_DIB:
 				if len(p.payload) <= 16 * 1024 * 1024 {
 					if png, ok := dib_to_png(p.payload, allocator); ok {
+						s.remote_has_copy = true
+						s.remote_set_at = time.tick_now()
 						res.remote_png = png
 						res.has_remote_png = true
 					}
@@ -387,6 +413,8 @@ server_finish_remote_file_download :: proc(s: ^Server, res: ^Server_Result, allo
 		}
 	}
 	if len(top) > 0 {
+		s.remote_has_copy = true
+		s.remote_set_at = time.tick_now()
 		res.remote_files = top[:]
 		res.has_remote_files = true
 	} else {

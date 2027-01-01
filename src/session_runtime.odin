@@ -73,7 +73,8 @@ Session_UI_Event_Kind :: enum {
 	Remote_Clip_Text,
 	Remote_Clip_PNG,
 	Remote_Clip_Files,
-	Clipboard_Ready,   // CLIPRDR handshake finished -> main thread may sync local clipboard
+	Clipboard_Ready,          // CLIPRDR handshake finished -> main thread may sync local clipboard
+	Clear_Injected_Clipboard, // Remote clipboard TTL expired -> clear OS pasteboard only if unchanged
 }
 
 Session_UI_Event :: struct {
@@ -403,11 +404,12 @@ session_trigger_reconnect :: proc(s: ^Session) {
 
 // Start the session's dedicated isolated OS thread.
 // Call once right after `session_init_display`.
-session_start_worker :: proc(s: ^Session, audio_subsystem_ok: bool, is_active, is_focused: bool) {
+session_start_worker :: proc(s: ^Session, audio_subsystem_ok: bool, is_active, is_focused: bool, clipboard_ttl := cliprdr.DEFAULT_CLIPBOARD_TTL) {
 	if s == nil || s.worker_started {
 		return
 	}
 	s.alloc = context.allocator
+	s.clipboard_ttl = clipboard_ttl
 	s.has_h264_decoder = s.disp.video_decoder.vtable != nil
 	s.worker_is_active = is_active
 	s.worker_is_focused = is_focused
@@ -475,6 +477,11 @@ session_stop_and_destroy :: proc(s: ^Session) {
 
 	session_snapshot_destroy(&s.shared_snap)
 	session_snapshot_destroy(&s.ui_snap)
+	if len(s.injected_clip_text) > 0 {
+		mem.zero_slice(transmute([]u8)s.injected_clip_text)
+		delete(s.injected_clip_text)
+		s.injected_clip_text = ""
+	}
 	display.display_destroy(&s.disp)
 	delete(s.label)
 	config.profile_destroy(&s.profile)
@@ -567,14 +574,28 @@ session_drain_ui_events :: proc(s: ^Session, app: ^App, cw: ^Client_Window) -> (
 		case .Remote_Clip_Files:
 			if s.ui_snap.clipboard_enabled && s.disp.is_active && len(ev.files) > 0 {
 				display.display_set_clipboard_files(ev.files)
-				app.last_pb_change_count = display.display_get_clipboard_change_count()
+				cc := display.display_get_clipboard_change_count()
+				app.last_pb_change_count = cc
+				s.injected_pb_change = cc
+				if len(s.injected_clip_text) > 0 {
+					mem.zero_slice(transmute([]u8)s.injected_clip_text)
+					delete(s.injected_clip_text)
+					s.injected_clip_text = ""
+				}
 				fmt.printf("[cliprdr] (%s) <- synced %d remote file(s) to local clipboard\n", s.label, len(ev.files))
 			}
 
 		case .Remote_Clip_PNG:
 			if s.ui_snap.clipboard_enabled && s.disp.is_active && len(ev.data) > 0 {
 				display.display_set_clipboard_png(ev.data)
-				app.last_pb_change_count = display.display_get_clipboard_change_count()
+				cc := display.display_get_clipboard_change_count()
+				app.last_pb_change_count = cc
+				s.injected_pb_change = cc
+				if len(s.injected_clip_text) > 0 {
+					mem.zero_slice(transmute([]u8)s.injected_clip_text)
+					delete(s.injected_clip_text)
+					s.injected_clip_text = ""
+				}
 				if s.verbose {
 					fmt.printf("[cliprdr] (%s) <- synced remote image (%d bytes PNG) to local clipboard\n", s.label, len(ev.data))
 				}
@@ -583,11 +604,31 @@ session_drain_ui_events :: proc(s: ^Session, app: ^App, cw: ^Client_Window) -> (
 		case .Remote_Clip_Text:
 			if s.ui_snap.clipboard_enabled && s.disp.is_active {
 				display.display_set_clipboard_text(ev.text)
-				app.last_pb_change_count = display.display_get_clipboard_change_count()
+				cc := display.display_get_clipboard_change_count()
+				app.last_pb_change_count = cc
+				s.injected_pb_change = cc
+				if len(s.injected_clip_text) > 0 {
+					mem.zero_slice(transmute([]u8)s.injected_clip_text)
+					delete(s.injected_clip_text)
+				}
+				s.injected_clip_text = strings.clone(ev.text)
 				if s.verbose {
 					fmt.printf("[cliprdr] (%s) <- synced remote text to local clipboard (%d bytes)\n", s.label, len(ev.text))
 				}
 			}
+
+		case .Clear_Injected_Clipboard:
+			os_cleared, new_cc := display.display_clear_clipboard_if_unchanged(s.injected_pb_change, s.injected_clip_text)
+			if os_cleared {
+				app.last_pb_change_count = new_cc
+			}
+			s.injected_pb_change = 0
+			if len(s.injected_clip_text) > 0 {
+				mem.zero_slice(transmute([]u8)s.injected_clip_text)
+				delete(s.injected_clip_text)
+				s.injected_clip_text = ""
+			}
+			fmt.printf("[cliprdr] (%s) clipboard TTL expired; cleared transferred copy (pasteboard_cleared=%v)\n", s.label, os_cleared)
 		}
 	}
 	return had_events
@@ -1612,12 +1653,23 @@ session_worker_main :: proc(raw: rawptr) {
 	when ODIN_OS != .Windows {
 		wake_rd = int(s.wake_fds[0])
 	}
+	last_clip_ttl_check := time.tick_now()
 
 	for !sync.atomic_load(&s.stop_flag) {
 		free_all(context.temp_allocator)
 
 		if session_worker_drain_cmds(s) {
 			break
+		}
+
+		if s.clipboard_ttl > 0 && time.tick_since(last_clip_ttl_check) >= time.Second {
+			last_clip_ttl_check = time.tick_now()
+			clr_loc, clr_rem := cliprdr.client_expire_if_needed(&s.clip, s.clipboard_ttl)
+			if clr_rem {
+				session_push_ui_event(s, Session_UI_Event{kind = .Clear_Injected_Clipboard})
+			} else if clr_loc && s.verbose {
+				fmt.printf("[cliprdr] (%s) clipboard TTL expired; wiped cached local clipboard buffer\n", s.label)
+			}
 		}
 
 		if s.connected {

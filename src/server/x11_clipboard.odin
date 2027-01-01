@@ -4,6 +4,7 @@ package server
 import "core:c"
 import "core:dynlib"
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:sync"
 
@@ -236,10 +237,31 @@ x11_clipboard_set_text :: proc(clip: ^X11_Clipboard, text: string) {
 	if clip == nil || !clip.active || clip.dpy == nil {
 		return
 	}
-	delete(clip.owned_text)
+	if len(clip.owned_text) > 0 {
+		mem.zero_slice(transmute([]u8)clip.owned_text)
+		delete(clip.owned_text)
+	}
 	clip.owned_text = strings.clone(text)
 	_ = g_xclip.XSetSelectionOwner(clip.dpy, clip.atom_clipboard, clip.win, X_CurrentTime)
 	_ = g_x11.XFlush(clip.dpy)
+}
+
+// Clear X11 CLIPBOARD ONLY if ordpd still owns the selection; leaves user-copied data intact.
+x11_clipboard_clear_if_owned :: proc(clip: ^X11_Clipboard) -> bool {
+	if clip == nil || !clip.active || clip.dpy == nil {
+		return false
+	}
+	if len(clip.owned_text) > 0 {
+		mem.zero_slice(transmute([]u8)clip.owned_text)
+		delete(clip.owned_text)
+		clip.owned_text = ""
+	}
+	if g_xclip.XGetSelectionOwner(clip.dpy, clip.atom_clipboard) == clip.win {
+		_ = g_xclip.XSetSelectionOwner(clip.dpy, clip.atom_clipboard, 0, X_CurrentTime)
+		_ = g_x11.XFlush(clip.dpy)
+		return true
+	}
+	return false
 }
 
 @(private)
