@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:net"
 import "core:slice"
 import "core:strings"
+import "core:time"
 
 when ODIN_OS == .Windows {
 	foreign import libssl "system:libssl"
@@ -84,6 +85,7 @@ foreign libcrypto {
 	X509_VERIFY_PARAM_set1_ip_asc :: proc(param: ^X509_VERIFY_PARAM, ipasc: cstring) -> c.int ---
 	EVP_sha256 :: proc() -> ^EVP_MD ---
 	ERR_get_error :: proc() -> c.ulong ---
+	ERR_clear_error :: proc() ---
 	ERR_error_string_n :: proc(e: c.ulong, buf: [^]u8, len: c.size_t) ---
 }
 
@@ -182,11 +184,13 @@ transport_upgrade_tls :: proc(t: ^Transport, allocator := context.allocator) -> 
 		return .TLS_Init_Failed
 	}
 
+	ERR_clear_error()
 	ret := SSL_connect(ssl)
 	if ret != 1 {
 		ssl_err := SSL_get_error(ssl, ret)
 		fmt.eprintf("[tls] SSL_connect failed (ret=%d, ssl_err=%d, errno=%d)\n", ret, ssl_err, last_socket_errno())
 		log_openssl_errors("[tls] SSL_connect")
+		ERR_clear_error()
 		SSL_free(ssl)
 		SSL_CTX_free(ctx)
 		return .TLS_Handshake_Failed
@@ -284,6 +288,9 @@ transport_upgrade_tls :: proc(t: ^Transport, allocator := context.allocator) -> 
 
 transport_set_blocking :: proc(t: ^Transport, blocking: bool) {
 	if t.connected {
+		if !blocking {
+			socket_clear_timeouts(t.sock)
+		}
 		_ = net.set_blocking(t.sock, blocking)
 	}
 }
@@ -300,6 +307,9 @@ transport_read :: proc(t: ^Transport, buf: []u8) -> (n: int, err: Error) {
 		return 0, .None
 	}
 	if t.tls_active {
+		// OpenSSL requires an empty per-thread error queue before SSL_read/SSL_get_error;
+		// leftover errors from another session on the same thread would misclassify WANT_READ as SSL_ERROR_SSL.
+		ERR_clear_error()
 		ret := SSL_read(t.ssl, raw_data(buf), c.int(len(buf)))
 		if ret > 0 {
 			return int(ret), .None
@@ -309,11 +319,14 @@ transport_read :: proc(t: ^Transport, buf: []u8) -> (n: int, err: Error) {
 		case SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE:
 			return 0, .Would_Block
 		case SSL_ERROR_ZERO_RETURN:
+			ERR_clear_error()
 			return 0, .EOF
 		case:
 			if t.verbose {
 				fmt.eprintf("[tls] SSL_read error (ret=%d, ssl_err=%d, errno=%d)\n", ret, ssl_err, last_socket_errno())
 				log_openssl_errors("[tls] SSL_read")
+			} else {
+				ERR_clear_error()
 			}
 			return 0, .IO_Error
 		}
@@ -352,6 +365,7 @@ transport_write_all :: proc(t: ^Transport, data: []u8) -> Error {
 	retries := 0
 	for total < len(data) {
 		if t.tls_active {
+			ERR_clear_error()
 			ret := SSL_write(t.ssl, raw_data(data[total:]), c.int(len(data) - total))
 			if ret > 0 {
 				total += int(ret)
@@ -364,11 +378,23 @@ transport_write_all :: proc(t: ^Transport, data: []u8) -> Error {
 				if t.verbose && retries == 1000 {
 					fmt.eprintf("[tls] SSL_write spinning on ssl_err=%d (total=%d/%d)\n", ssl_err, total, len(data))
 				}
+				if retries > 64 {
+					// Avoid burning CPU or wedging other sessions on a stalled peer socket.
+					if retries > 5000 {
+						ERR_clear_error()
+						return .IO_Error
+					}
+					when ODIN_OS != .JS {
+						time.sleep(1 * time.Millisecond)
+					}
+				}
 				continue
 			}
 			if t.verbose {
 				fmt.eprintf("[tls] SSL_write error (ret=%d, ssl_err=%d, errno=%d)\n", ret, ssl_err, last_socket_errno())
 				log_openssl_errors("[tls] SSL_write")
+			} else {
+				ERR_clear_error()
 			}
 			return .IO_Error
 		} else {
@@ -390,7 +416,9 @@ transport_write_all :: proc(t: ^Transport, data: []u8) -> Error {
 
 transport_close :: proc(t: ^Transport) {
 	if t.ssl != nil {
+		ERR_clear_error()
 		SSL_shutdown(t.ssl)
+		ERR_clear_error()
 		SSL_free(t.ssl)
 		t.ssl = nil
 	}

@@ -339,12 +339,15 @@ transport_accept_tls :: proc(t: ^Transport, srv: ^Server_TLS) -> Error {
 		SSL_free(ssl)
 		return .TLS_Init_Failed
 	}
+	ERR_clear_error()
 	ret := SSL_accept(ssl)
 	if ret != 1 {
 		ssl_err := SSL_get_error(ssl, ret)
 		if t.verbose {
 			fmt.eprintf("[tls] SSL_accept failed (ret=%d, ssl_err=%d)\n", ret, ssl_err)
 			log_openssl_errors("[tls] SSL_accept")
+		} else {
+			ERR_clear_error()
 		}
 		SSL_free(ssl)
 		return .TLS_Handshake_Failed

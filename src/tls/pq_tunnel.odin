@@ -26,8 +26,8 @@ PQ_Tunnel :: struct {
 	verbose:          bool,
 }
 
-pq_tunnel_connect :: proc(remote_host: string, remote_port: u16, verbose := false) -> (tun: ^PQ_Tunnel, err: Error) {
-	tr, cerr := transport_connect(remote_host, remote_port, verbose)
+pq_tunnel_connect :: proc(remote_host: string, remote_port: u16, verbose := false, cancel_flag: ^bool = nil) -> (tun: ^PQ_Tunnel, err: Error) {
+	tr, cerr := transport_connect(remote_host, remote_port, verbose, cancel_flag)
 	if cerr != .None {
 		return nil, cerr
 	}

@@ -17,7 +17,13 @@ last_socket_errno :: proc() -> int {
 	return int(windows.WSAGetLastError())
 }
 
-transport_connect :: proc(host: string, port: u16, verbose := false) -> (t: Transport, err: Error) {
+@(private)
+socket_clear_timeouts :: proc(sock: net.TCP_Socket) {
+	_ = sock
+}
+
+transport_connect :: proc(host: string, port: u16, verbose := false, cancel_flag: ^bool = nil) -> (t: Transport, err: Error) {
+	_ = cancel_flag
 	t.verbose = verbose
 	sock, dial_err := net.dial_tcp(host, int(port))
 	if dial_err != nil {
@@ -117,4 +123,20 @@ transport_poll_pair :: proc(a, b: ^Transport, timeout_ms: int) -> (a_ready, b_re
 		b_ready = (pfds[1].revents & mask) != 0
 	}
 	return a_ready, b_ready
+}
+
+transport_poll_with_wake :: proc(t: ^Transport, wake_fd: int, timeout_ms: int) -> (net_ready, wake_ready: bool) {
+	_ = wake_fd
+	if t == nil || !t.connected {
+		return false, false
+	}
+	if transport_has_buffered_data(t) {
+		return true, false
+	}
+	pfd := windows.WSA_POLLFD{fd = windows.SOCKET(t.sock), events = windows.POLLRDNORM}
+	if windows.WSAPoll(&pfd, 1, c.int(min(timeout_ms, 10))) > 0 {
+		mask := i16(windows.POLLRDNORM | windows.POLLHUP | windows.POLLERR)
+		net_ready = (pfd.revents & mask) != 0
+	}
+	return net_ready, false
 }

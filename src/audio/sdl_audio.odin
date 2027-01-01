@@ -11,6 +11,7 @@ import "../rdpsnd"
 
 Player :: struct {
 	subsystem_ok:    bool,
+	owns_subsystem:  bool,
 	open_failed:     bool,
 	stream:          ^sdl.AudioStream,
 	sample_rate:     u32,
@@ -24,23 +25,40 @@ Player :: struct {
 	allocator:       mem.Allocator,
 }
 
-player_init :: proc(verbose := false, allocator := context.allocator) -> Player {
-	p := Player {
-		vol_left  = 0xFFFF,
-		vol_right = 0xFFFF,
-		verbose   = verbose,
-		scratch   = make([dynamic]u8, 0, 0, allocator),
-		allocator = allocator,
-	}
+// Initialize SDL3 audio subsystem once for the whole process so individual sessions
+// can each own and destroy their own independent SDL_AudioStream without interfering.
+subsystem_init :: proc(verbose := false) -> bool {
 	if !sdl.InitSubSystem({.AUDIO}) {
 		fmt.eprintf("[audio] SDL3 audio init failed (audio disabled): %s\n", sdl.GetError())
-		return p
+		return false
 	}
-	p.subsystem_ok = true
 	if verbose {
 		drv := sdl.GetCurrentAudioDriver()
 		fmt.printf("[audio] SDL3 audio driver: %s\n", drv if drv != nil else "<unknown>")
 	}
+	return true
+}
+
+subsystem_quit :: proc() {
+	sdl.QuitSubSystem({.AUDIO})
+}
+
+player_create :: proc(subsystem_ok: bool, verbose := false, allocator := context.allocator) -> Player {
+	return Player {
+		subsystem_ok   = subsystem_ok,
+		owns_subsystem = false,
+		vol_left       = 0xFFFF,
+		vol_right      = 0xFFFF,
+		verbose        = verbose,
+		scratch        = make([dynamic]u8, 0, 0, allocator),
+		allocator      = allocator,
+	}
+}
+
+player_init :: proc(verbose := false, allocator := context.allocator) -> Player {
+	ok := subsystem_init(verbose)
+	p := player_create(ok, verbose, allocator)
+	p.owns_subsystem = ok
 	return p
 }
 
@@ -50,10 +68,11 @@ player_destroy :: proc(p: ^Player) {
 		p.stream = nil
 	}
 	delete(p.scratch)
-	if p.subsystem_ok {
+	if p.owns_subsystem && p.subsystem_ok {
 		sdl.QuitSubSystem({.AUDIO})
-		p.subsystem_ok = false
+		p.owns_subsystem = false
 	}
+	p.subsystem_ok = false
 }
 
 player_set_volume :: proc(p: ^Player, left, right: u16) {

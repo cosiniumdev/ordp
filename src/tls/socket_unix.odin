@@ -5,6 +5,7 @@ import "core:c"
 import "core:fmt"
 import "core:net"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 
 @(private)
@@ -18,7 +19,14 @@ last_socket_errno :: proc() -> int {
 	return int(posix.errno())
 }
 
-transport_connect :: proc(host: string, port: u16, verbose := false) -> (t: Transport, err: Error) {
+@(private)
+socket_clear_timeouts :: proc(sock: net.TCP_Socket) {
+	tv := posix.timeval{tv_sec = 0, tv_usec = 0}
+	_ = posix.setsockopt(posix.FD(sock), posix.SOL_SOCKET, .RCVTIMEO, &tv, size_of(tv))
+	_ = posix.setsockopt(posix.FD(sock), posix.SOL_SOCKET, .SNDTIMEO, &tv, size_of(tv))
+}
+
+transport_connect :: proc(host: string, port: u16, verbose := false, cancel_flag: ^bool = nil) -> (t: Transport, err: Error) {
 	t.verbose = verbose
 
 	// Use OS getaddrinfo so /etc/hosts, nsswitch.conf (libvirt, mDNS, systemd-resolved),
@@ -65,7 +73,55 @@ transport_connect :: proc(host: string, port: u16, verbose := false) -> (t: Tran
 			continue
 		}
 
+		// Non-blocking connect with a 5s timeout so unreachable hosts don't hang for macOS's 75s SYN timeout.
+		_ = net.set_blocking(net.TCP_Socket(fd), false)
+		conn_ok := false
 		if posix.connect(fd, ai.ai_addr, ai.ai_addrlen) == .OK {
+			conn_ok = true
+		} else {
+			e := posix.errno()
+			if e == .EINPROGRESS {
+				pfd := posix.pollfd{fd = fd, events = {.OUT}}
+				waited := 0
+				for waited < 5000 {
+					if cancel_flag != nil && sync.atomic_load(cancel_flag) {
+						last_errno = .ECANCELED
+						break
+					}
+					pr := posix.poll(&pfd, 1, 100)
+					if pr > 0 {
+						so_err: c.int = 0
+						so_len := posix.socklen_t(size_of(so_err))
+						if posix.getsockopt(fd, posix.SOL_SOCKET, .ERROR, &so_err, &so_len) == .OK && so_err == 0 {
+							conn_ok = true
+						} else {
+							last_errno = posix.Errno(so_err) if so_err != 0 else posix.errno()
+						}
+						break
+					} else if pr < 0 {
+						pe := posix.errno()
+						if pe == .EINTR {
+							continue
+						}
+						last_errno = pe
+						break
+					}
+					waited += 100
+					if waited >= 5000 {
+						last_errno = .ETIMEDOUT
+					}
+				}
+			} else {
+				last_errno = e
+			}
+		}
+
+		if conn_ok {
+			_ = net.set_blocking(net.TCP_Socket(fd), true)
+			// Apply a 10s handshake I/O timeout while blocking; non-blocking mode ignores it once connected.
+			tv := posix.timeval{tv_sec = 10, tv_usec = 0}
+			_ = posix.setsockopt(fd, posix.SOL_SOCKET, .RCVTIMEO, &tv, size_of(tv))
+			_ = posix.setsockopt(fd, posix.SOL_SOCKET, .SNDTIMEO, &tv, size_of(tv))
 			t.sock = net.TCP_Socket(fd)
 			t.host = strings.clone(host)
 			_ = net.set_option(t.sock, .TCP_Nodelay, true)
@@ -76,7 +132,6 @@ transport_connect :: proc(host: string, port: u16, verbose := false) -> (t: Tran
 			return t, .None
 		}
 
-		last_errno = posix.errno()
 		if verbose {
 			fmt.printf("[tls] connect(%s:%d) failed: %s (%v)\n", addr_str, port, posix.strerror(last_errno), last_errno)
 		}
@@ -213,4 +268,39 @@ transport_poll_pair :: proc(a, b: ^Transport, timeout_ms: int) -> (a_ready, b_re
 		b_ready = (.IN in pfds[1].revents) || (.HUP in pfds[1].revents) || (.ERR in pfds[1].revents)
 	}
 	return a_ready, b_ready
+}
+
+// Wait until either `t` has readable network/TLS data or `wake_fd` is signaled (or timeout expires).
+transport_poll_with_wake :: proc(t: ^Transport, wake_fd: int, timeout_ms: int) -> (net_ready, wake_ready: bool) {
+	if t != nil && t.connected && transport_has_buffered_data(t) {
+		return true, false
+	}
+	pfds: [2]posix.pollfd
+	nfds: posix.nfds_t = 0
+	net_idx := -1
+	wake_idx := -1
+	if t != nil && t.connected {
+		net_idx = int(nfds)
+		pfds[nfds] = posix.pollfd{fd = posix.FD(t.sock), events = {.IN}}
+		nfds += 1
+	}
+	if wake_fd >= 0 {
+		wake_idx = int(nfds)
+		pfds[nfds] = posix.pollfd{fd = posix.FD(wake_fd), events = {.IN}}
+		nfds += 1
+	}
+	if nfds == 0 {
+		return false, false
+	}
+	if posix.poll(&pfds[0], nfds, c.int(timeout_ms)) > 0 {
+		if net_idx >= 0 {
+			ev := pfds[net_idx].revents
+			net_ready = (.IN in ev) || (.HUP in ev) || (.ERR in ev) || (.NVAL in ev)
+		}
+		if wake_idx >= 0 {
+			ev := pfds[wake_idx].revents
+			wake_ready = (.IN in ev) || (.HUP in ev) || (.ERR in ev)
+		}
+	}
+	return net_ready, wake_ready
 }
