@@ -6,6 +6,7 @@ import "core:c"
 import "core:encoding/endian"
 import "core:fmt"
 import "core:mem"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:sys/posix"
@@ -281,10 +282,20 @@ Mac_NSObject :: struct { using _: intrinsics.objc_object }
 Mac_NSString :: struct { using _: intrinsics.objc_object }
 @(private, objc_class = "NSArray")
 Mac_NSArray :: struct { using _: intrinsics.objc_object }
+@(private, objc_class = "NSMutableArray")
+Mac_NSMutableArray :: struct { using _: intrinsics.objc_object }
 @(private, objc_class = "NSError")
 Mac_NSError :: struct { using _: intrinsics.objc_object }
 @(private, objc_class = "NSPasteboard")
 Mac_NSPasteboard :: struct { using _: intrinsics.objc_object }
+@(private, objc_class = "NSPasteboardItem")
+Mac_NSPasteboardItem :: struct { using _: intrinsics.objc_object }
+@(private, objc_class = "NSURL")
+Mac_NSURL :: struct { using _: intrinsics.objc_object }
+@(private, objc_class = "NSData")
+Mac_NSData :: struct { using _: intrinsics.objc_object }
+@(private, objc_class = "NSBitmapImageRep")
+Mac_NSBitmapImageRep :: struct { using _: intrinsics.objc_object }
 @(private, objc_class = "SCShareableContent")
 Mac_SCShareableContent :: struct { using _: intrinsics.objc_object }
 @(private, objc_class = "SCDisplay")
@@ -1863,10 +1874,94 @@ macos_audio_log_diag :: proc(b: ^MacOS_Backend, on_close := false) {
 	}
 }
 
+Mac_Clip_Kind :: enum {
+	None,
+	Text,
+	PNG,
+	Files,
+}
+
+Mac_Clip_Change :: struct {
+	kind:  Mac_Clip_Kind,
+	text:  string,
+	png:   []u8,
+	files: []string,
+}
+
+@(private)
+macos_pasteboard_read_files :: proc(pb: ^Mac_NSPasteboard, allocator: mem.Allocator) -> (paths: []string, ok: bool) {
+	items := intrinsics.objc_send(^Mac_NSArray, pb, "pasteboardItems")
+	if items == nil {
+		return nil, false
+	}
+	count := int(intrinsics.objc_send(c.ulong, items, "count"))
+	if count <= 0 {
+		return nil, false
+	}
+	type_file_url := mac_ns_str("public.file-url")
+	out := make([dynamic]string, 0, count, allocator)
+	for i in 0 ..< count {
+		item := intrinsics.objc_send(^Mac_NSPasteboardItem, items, "objectAtIndex:", c.ulong(i))
+		if item == nil {
+			continue
+		}
+		url_str := intrinsics.objc_send(^Mac_NSString, item, "stringForType:", type_file_url)
+		if url_str == nil {
+			continue
+		}
+		url := intrinsics.objc_send(^Mac_NSURL, Mac_NSURL, "URLWithString:", url_str)
+		if url == nil || !intrinsics.objc_send(bool, url, "isFileURL") {
+			continue
+		}
+		// Resolve Finder file-reference URLs (file:///.file/id=...) to real POSIX file paths.
+		if fp := intrinsics.objc_send(^Mac_NSURL, url, "filePathURL"); fp != nil {
+			url = fp
+		}
+		path_ns := intrinsics.objc_send(^Mac_NSString, url, "path")
+		if path_ns == nil {
+			continue
+		}
+		cpath := intrinsics.objc_send(cstring, path_ns, "UTF8String")
+		if cpath != nil && len(cpath) > 0 {
+			append(&out, strings.clone(string(cpath), allocator))
+		}
+	}
+	if len(out) == 0 {
+		delete(out)
+		return nil, false
+	}
+	return out[:], true
+}
+
+@(private)
+macos_pasteboard_read_png :: proc(pb: ^Mac_NSPasteboard, allocator: mem.Allocator) -> (png: []u8, ok: bool) {
+	data := intrinsics.objc_send(^Mac_NSData, pb, "dataForType:", mac_ns_str("public.png"))
+	if data == nil {
+		tiff := intrinsics.objc_send(^Mac_NSData, pb, "dataForType:", mac_ns_str("public.tiff"))
+		if tiff != nil {
+			rep := intrinsics.objc_send(^Mac_NSBitmapImageRep, Mac_NSBitmapImageRep, "imageRepWithData:", tiff)
+			if rep != nil {
+				// NSBitmapImageFileTypePNG == 4
+				data = intrinsics.objc_send(^Mac_NSData, rep, "representationUsingType:properties:", c.ulong(4), rawptr(nil))
+			}
+		}
+	}
+	if data == nil {
+		return nil, false
+	}
+	n := int(intrinsics.objc_send(c.ulong, data, "length"))
+	ptr := intrinsics.objc_send(rawptr, data, "bytes")
+	if n <= 0 || ptr == nil {
+		return nil, false
+	}
+	src := ([^]u8)(ptr)[:n]
+	return slice.clone(src, allocator), true
+}
+
 // Drain wake pipe notifications, check stream/display health, and poll NSPasteboard for local clipboard changes.
-macos_poll_events :: proc(b: ^MacOS_Backend, allocator := context.temp_allocator) -> (frame_dirty: bool, needs_reopen: bool, new_clip_text: string, has_new_clip: bool) {
+macos_poll_events :: proc(b: ^MacOS_Backend, allocator := context.temp_allocator) -> (frame_dirty: bool, needs_reopen: bool, clip: Mac_Clip_Change) {
 	if b == nil || !b.active {
-		return false, false, "", false
+		return false, false, {}
 	}
 	if b.wake_fds[0] >= 0 {
 		drain: [64]u8
@@ -1902,16 +1997,22 @@ macos_poll_events :: proc(b: ^MacOS_Backend, allocator := context.temp_allocator
 			cc := intrinsics.objc_send(c.long, pb, "changeCount")
 			if cc != b.last_pb_change {
 				b.last_pb_change = cc
-				if ns_txt := intrinsics.objc_send(^Mac_NSString, pb, "stringForType:", NSPasteboardTypeString); ns_txt != nil {
+				// 1. Files first (Finder also writes icon TIFF + filename string on Cmd+C).
+				if files, fok := macos_pasteboard_read_files(pb, allocator); fok && len(files) > 0 {
+					clip = Mac_Clip_Change{kind = .Files, files = files}
+				} else if png, pok := macos_pasteboard_read_png(pb, allocator); pok && len(png) > 0 {
+					// 2. PNG/TIFF image second.
+					clip = Mac_Clip_Change{kind = .PNG, png = png}
+				} else if ns_txt := intrinsics.objc_send(^Mac_NSString, pb, "stringForType:", NSPasteboardTypeString); ns_txt != nil {
+					// 3. Plain UTF-8 text fallback.
 					if utf8 := intrinsics.objc_send(cstring, ns_txt, "UTF8String"); utf8 != nil {
-						new_clip_text = strings.clone(string(utf8), allocator)
-						has_new_clip = true
+						clip = Mac_Clip_Change{kind = .Text, text = strings.clone(string(utf8), allocator)}
 					}
 				}
 			}
 		}
 	}
-	return frame_dirty, needs_reopen, new_clip_text, has_new_clip
+	return frame_dirty, needs_reopen, clip
 }
 
 // Acquire a retained reference to the latest zero-copy 420v IOSurface CVPixelBuffer along
@@ -1972,6 +2073,59 @@ macos_clipboard_set_text :: proc(b: ^MacOS_Backend, text: string) {
 	_ = intrinsics.objc_send(c.long, pb, "clearContents")
 	c_text := strings.clone_to_cstring(text, context.temp_allocator)
 	_ = intrinsics.objc_send(u8, pb, "setString:forType:", mac_ns_str(c_text), NSPasteboardTypeString)
+	b.last_pb_change = intrinsics.objc_send(c.long, pb, "changeCount")
+}
+
+macos_clipboard_set_files :: proc(b: ^MacOS_Backend, paths: []string) {
+	if b == nil || !b.active || len(paths) == 0 {
+		return
+	}
+	pool := objc_autoreleasePoolPush()
+	defer objc_autoreleasePoolPop(pool)
+
+	pb := intrinsics.objc_send(^Mac_NSPasteboard, Mac_NSPasteboard, "generalPasteboard")
+	if pb == nil {
+		return
+	}
+	arr := intrinsics.objc_send(^Mac_NSMutableArray, Mac_NSMutableArray, "arrayWithCapacity:", c.ulong(len(paths)))
+	if arr == nil {
+		return
+	}
+	for p in paths {
+		if len(p) == 0 {
+			continue
+		}
+		cp := strings.clone_to_cstring(p, context.temp_allocator)
+		url := intrinsics.objc_send(^Mac_NSURL, Mac_NSURL, "fileURLWithPath:", mac_ns_str(cp))
+		if url != nil {
+			intrinsics.objc_send(nil, arr, "addObject:", url)
+		}
+	}
+	if intrinsics.objc_send(c.ulong, arr, "count") == 0 {
+		return
+	}
+	_ = intrinsics.objc_send(c.long, pb, "clearContents")
+	_ = intrinsics.objc_send(bool, pb, "writeObjects:", arr)
+	b.last_pb_change = intrinsics.objc_send(c.long, pb, "changeCount")
+}
+
+macos_clipboard_set_png :: proc(b: ^MacOS_Backend, png_bytes: []u8) {
+	if b == nil || !b.active || len(png_bytes) == 0 {
+		return
+	}
+	pool := objc_autoreleasePoolPush()
+	defer objc_autoreleasePoolPop(pool)
+
+	pb := intrinsics.objc_send(^Mac_NSPasteboard, Mac_NSPasteboard, "generalPasteboard")
+	if pb == nil {
+		return
+	}
+	data := intrinsics.objc_send(^Mac_NSData, Mac_NSData, "dataWithBytes:length:", raw_data(png_bytes), c.ulong(len(png_bytes)))
+	if data == nil {
+		return
+	}
+	_ = intrinsics.objc_send(c.long, pb, "clearContents")
+	_ = intrinsics.objc_send(bool, pb, "setData:forType:", data, mac_ns_str("public.png"))
 	b.last_pb_change = intrinsics.objc_send(c.long, pb, "changeCount")
 }
 

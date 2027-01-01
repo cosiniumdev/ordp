@@ -39,6 +39,8 @@ clip_fs_pid :: proc() -> int { return 0 }
 @(private)
 clip_fs_mkdir_all :: proc(path: string) {}
 @(private)
+clip_fs_remove_all :: proc(path: string) {}
+@(private)
 clip_fs_create :: proc(path: string) -> (Clip_FS_File, bool) { return nil, false }
 @(private)
 clip_fs_read_file_range :: proc(path: string, offset: i64, dst: []u8) -> (int, bool) { return 0, false }

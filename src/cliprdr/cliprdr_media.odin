@@ -69,6 +69,13 @@ clip_fs_mkdir_all :: proc(path: string) {
 }
 
 @(private)
+clip_fs_remove_all :: proc(path: string) {
+	if len(path) > 0 {
+		_ = os.remove_all(path)
+	}
+}
+
+@(private)
 clip_fs_create :: proc(path: string) -> (Clip_FS_File, bool) {
 	f, err := os.create(path)
 	return f, err == nil

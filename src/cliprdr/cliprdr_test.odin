@@ -1,6 +1,9 @@
 #+build !js
 package cliprdr
 
+import "core:fmt"
+import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:testing"
 import "../dvc"
@@ -281,4 +284,147 @@ test_cliprdr_server_client_roundtrip :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, got_text)
+}
+
+@(test)
+test_cliprdr_server_client_bidirectional_files_and_png :: proc(t: ^testing.T) {
+	srv := server_init()
+	defer server_destroy(&srv)
+	cl := client_init()
+	defer client_destroy(&cl)
+
+	// Helper to pump queued PDUs between client and server until quiescence.
+	pump :: proc(
+		t: ^testing.T,
+		cl: ^Client,
+		srv: ^Server,
+		initial_from_srv: [][]u8,
+		initial_from_cli: [][]u8,
+	) -> (
+		srv_files: [dynamic]string,
+		cli_files: [dynamic]string,
+		srv_png: []u8,
+		cli_png: []u8,
+	) {
+		srv_q := make([dynamic][]u8, 0, 8, context.temp_allocator)
+		cli_q := make([dynamic][]u8, 0, 8, context.temp_allocator)
+		for p in initial_from_srv { append(&srv_q, p) }
+		for p in initial_from_cli { append(&cli_q, p) }
+
+		steps := 0
+		for (len(srv_q) > 0 || len(cli_q) > 0) && steps < 256 {
+			steps += 1
+			if len(srv_q) > 0 {
+				p := srv_q[0]
+				ordered_remove(&srv_q, 0)
+				chunks := dvc.encode_svc_chunks(p, dvc.CHANNEL_FLAG_SHOW_PROTOCOL, context.temp_allocator)
+				for ch in chunks {
+					cr, cerr := client_process_svc(cl, ch, "", context.temp_allocator)
+					testing.expect_value(t, cerr, Error.None)
+					for out in cr.outgoing_pdus {
+						append(&cli_q, out)
+					}
+					if cr.has_remote_files {
+						for f in cr.remote_files {
+							append(&cli_files, strings.clone(f, context.temp_allocator))
+						}
+					}
+					if cr.has_remote_png {
+						cli_png = slice.clone(cr.remote_png, context.temp_allocator)
+					}
+				}
+			}
+			if len(cli_q) > 0 {
+				p := cli_q[0]
+				ordered_remove(&cli_q, 0)
+				sr, serr := server_process_pdu(srv, p, context.temp_allocator)
+				testing.expect_value(t, serr, Error.None)
+				for out in sr.outgoing_pdus {
+					append(&srv_q, out)
+				}
+				if sr.has_remote_files {
+					for f in sr.remote_files {
+						append(&srv_files, strings.clone(f, context.temp_allocator))
+					}
+				}
+				if sr.has_remote_png {
+					srv_png = slice.clone(sr.remote_png, context.temp_allocator)
+				}
+			}
+		}
+		testing.expect(t, len(srv_q) == 0 && len(cli_q) == 0)
+		return
+	}
+
+	// 1. Handshake negotiates file transfer capabilities both ways.
+	init_pdus := server_start_pdus(&srv, context.temp_allocator)
+	sf0, cf0, _, _ := pump(t, &cl, &srv, init_pdus[:], nil)
+	delete(sf0)
+	delete(cf0)
+	testing.expect(t, cl.ready)
+	testing.expect(t, cl.server_supports_files)
+	testing.expect(t, srv.client_supports_files)
+
+	// 2. Create temporary test files (one multi-chunk > 64 KB + one nested directory).
+	src_root := fmt.tprintf("/tmp/ordp-clip-test-src-%d", os.get_pid())
+	defer _ = os.remove_all(src_root)
+	_ = os.make_directory_all(fmt.tprintf("%s/bundle/sub", src_root))
+
+	big_payload := make([]u8, 100 * 1024, context.temp_allocator)
+	for i in 0 ..< len(big_payload) {
+		big_payload[i] = u8((i * 31 + 7) & 0xFF)
+	}
+	big_src := fmt.tprintf("%s/big.bin", src_root)
+	testing.expect(t, os.write_entire_file(big_src, big_payload) == nil)
+	nested_src := fmt.tprintf("%s/bundle/sub/note.txt", src_root)
+	testing.expect(t, os.write_entire_file(nested_src, transmute([]u8)string("hello nested")) == nil)
+
+	// 3. Client -> Server file transfer (file + nested folder).
+	cli_paths := [2]string{big_src, fmt.tprintf("%s/bundle", src_root)}
+	cli_fl, cli_ok := client_notify_local_files(&cl, cli_paths[:], context.temp_allocator)
+	testing.expect(t, cli_ok)
+	sf1, cf1, _, _ := pump(t, &cl, &srv, nil, [][]u8{cli_fl})
+	defer delete(sf1)
+	defer delete(cf1)
+
+	testing.expect_value(t, len(sf1), 2)
+	staged_big := fmt.tprintf("%s/big.bin", srv.remote_staging_dir)
+	got_big, big_err := os.read_entire_file(staged_big, context.temp_allocator)
+	testing.expect(t, big_err == nil)
+	testing.expect(t, slice.equal(got_big, big_payload))
+
+	staged_nested := fmt.tprintf("%s/bundle/sub/note.txt", srv.remote_staging_dir)
+	got_nested, nested_err := os.read_entire_file(staged_nested, context.temp_allocator)
+	testing.expect(t, nested_err == nil)
+	testing.expect_value(t, string(got_nested), "hello nested")
+
+	// 4. Server -> Client file transfer.
+	srv_fl, srv_ok := server_announce_local_files(&srv, cli_paths[:], context.temp_allocator)
+	testing.expect(t, srv_ok)
+	sf2, cf2, _, _ := pump(t, &cl, &srv, [][]u8{srv_fl}, nil)
+	defer delete(sf2)
+	defer delete(cf2)
+	defer _ = os.remove_all(cl.remote_staging_dir)
+
+	testing.expect_value(t, len(cf2), 2)
+	cli_staged_big := fmt.tprintf("%s/big.bin", cl.remote_staging_dir)
+	got_cli_big, cli_big_err := os.read_entire_file(cli_staged_big, context.temp_allocator)
+	testing.expect(t, cli_big_err == nil)
+	testing.expect(t, slice.equal(got_cli_big, big_payload))
+
+	// 5. Bidirectional PNG image transfer.
+	sample_png := [12]u8{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4}
+	c_png_fl, c_png_ok := client_notify_local_png(&cl, sample_png[:], context.temp_allocator)
+	testing.expect(t, c_png_ok)
+	sf3, cf3, got_srv_png, _ := pump(t, &cl, &srv, nil, [][]u8{c_png_fl})
+	delete(sf3)
+	delete(cf3)
+	testing.expect(t, slice.equal(got_srv_png, sample_png[:]))
+
+	s_png_fl, s_png_ok := server_announce_local_png(&srv, sample_png[:], context.temp_allocator)
+	testing.expect(t, s_png_ok)
+	sf4, cf4, _, got_cli_png := pump(t, &cl, &srv, [][]u8{s_png_fl}, nil)
+	delete(sf4)
+	delete(cf4)
+	testing.expect(t, slice.equal(got_cli_png, sample_png[:]))
 }

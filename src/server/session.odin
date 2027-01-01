@@ -374,7 +374,23 @@ handle_cliprdr_svc :: proc(s: ^Session, raw_svc: []u8) -> tls.Error {
 			return werr
 		}
 	}
-	if res.has_remote_text {
+	if res.has_remote_files && len(res.remote_files) > 0 {
+		when ODIN_OS == .Darwin {
+			if s.use_mac {
+				macos_clipboard_set_files(&s.mac, res.remote_files)
+			}
+			fmt.printf("[ordpd] %s: clipboard received %d file(s) -> macOS pasteboard\n", s.peer_ip, len(res.remote_files))
+		}
+	} else if res.has_remote_png && len(res.remote_png) > 0 {
+		when ODIN_OS == .Darwin {
+			if s.use_mac {
+				macos_clipboard_set_png(&s.mac, res.remote_png)
+			}
+			if s.cfg.verbose {
+				fmt.printf("[ordpd] clipboard client -> macOS (%d bytes PNG)\n", len(res.remote_png))
+			}
+		}
+	} else if res.has_remote_text {
 		when ODIN_OS == .Darwin {
 			if s.use_mac {
 				macos_clipboard_set_text(&s.mac, res.remote_text)
@@ -1465,7 +1481,7 @@ handle_client_connection :: proc(
 		// Drain desktop events (ScreenCaptureKit + NSPasteboard on macOS, XDamage + X11 Clipboard on Linux/FreeBSD)
 		when ODIN_OS == .Darwin {
 			if s.use_mac {
-				dmg, needs_reopen, new_mac_text, has_new_text := macos_poll_events(&s.mac, context.temp_allocator)
+				dmg, needs_reopen, mac_clip := macos_poll_events(&s.mac, context.temp_allocator)
 				if needs_reopen {
 					reopen_ok, resized := macos_backend_reopen(&s.mac)
 					if reopen_ok {
@@ -1491,14 +1507,39 @@ handle_client_connection :: proc(
 				if dmg {
 					s.mac_dirty = true
 				}
-				if has_new_text && !cfg.no_clipboard && s.cliprdr_channel_id != 0 {
-					fl := cliprdr.server_announce_local_text(&s.clip_srv, new_mac_text, context.temp_allocator)
-					if werr := send_svc_payload(&s, s.cliprdr_channel_id, fl, dvc.CHANNEL_FLAG_SHOW_PROTOCOL); werr != .None {
-						s.running = false
-						break
+				if mac_clip.kind != .None && !cfg.no_clipboard && s.cliprdr_channel_id != 0 {
+					switch mac_clip.kind {
+					case .Files:
+						if fl, ok := cliprdr.server_announce_local_files(&s.clip_srv, mac_clip.files, context.temp_allocator); ok {
+							if werr := send_svc_payload(&s, s.cliprdr_channel_id, fl, dvc.CHANNEL_FLAG_SHOW_PROTOCOL); werr != .None {
+								s.running = false
+								break
+							}
+							fmt.printf("[ordpd] %s: clipboard offering %d macOS file(s) -> client\n", s.peer_ip, len(s.clip_srv.local_files))
+						}
+					case .PNG:
+						if fl, ok := cliprdr.server_announce_local_png(&s.clip_srv, mac_clip.png, context.temp_allocator); ok {
+							if werr := send_svc_payload(&s, s.cliprdr_channel_id, fl, dvc.CHANNEL_FLAG_SHOW_PROTOCOL); werr != .None {
+								s.running = false
+								break
+							}
+							if cfg.verbose {
+								fmt.printf("[ordpd] clipboard macOS -> client (%d bytes PNG)\n", len(mac_clip.png))
+							}
+						}
+					case .Text:
+						fl := cliprdr.server_announce_local_text(&s.clip_srv, mac_clip.text, context.temp_allocator)
+						if werr := send_svc_payload(&s, s.cliprdr_channel_id, fl, dvc.CHANNEL_FLAG_SHOW_PROTOCOL); werr != .None {
+							s.running = false
+							break
+						}
+						if cfg.verbose {
+							fmt.printf("[ordpd] clipboard macOS -> client (%d bytes)\n", len(mac_clip.text))
+						}
+					case .None:
 					}
-					if cfg.verbose {
-						fmt.printf("[ordpd] clipboard macOS -> client (%d bytes)\n", len(new_mac_text))
+					if !s.running {
+						break
 					}
 				}
 			}

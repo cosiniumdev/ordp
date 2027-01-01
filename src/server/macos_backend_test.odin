@@ -20,6 +20,11 @@ test_macos_frameworks_linked :: proc(t: ^testing.T) {
 	testing.expect(t, objc.objc_lookUpClass("SCStreamConfiguration") != nil)
 	testing.expect(t, objc.objc_lookUpClass("SCStream") != nil)
 	testing.expect(t, objc.objc_lookUpClass("NSPasteboard") != nil)
+	testing.expect(t, objc.objc_lookUpClass("NSPasteboardItem") != nil)
+	testing.expect(t, objc.objc_lookUpClass("NSMutableArray") != nil)
+	testing.expect(t, objc.objc_lookUpClass("NSURL") != nil)
+	testing.expect(t, objc.objc_lookUpClass("NSData") != nil)
+	testing.expect(t, objc.objc_lookUpClass("NSBitmapImageRep") != nil)
 }
 
 @(test)

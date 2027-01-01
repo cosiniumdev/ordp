@@ -9,6 +9,12 @@ import "core:strings"
 
 // Native macOS NSPasteboard bridge for rich clipboard (PNG images and Finder file URLs).
 
+foreign import AppKit_Clip "system:AppKit.framework"
+
+foreign AppKit_Clip {
+	NSPasteboardTypeString: ^NSString
+}
+
 @(private, objc_class = "NSPasteboard")
 NSPasteboard :: struct {
 	using _: intrinsics.objc_object,
@@ -41,6 +47,7 @@ NSBitmapImageRep :: struct {
 
 // Fast O(1) pasteboard generation counter to detect non-text clipboard changes (images, Finder files).
 display_get_clipboard_change_count :: proc() -> int {
+	_ = NSPasteboardTypeString
 	pb := intrinsics.objc_send(^NSPasteboard, NSPasteboard, "generalPasteboard")
 	if pb == nil {
 		return 0
@@ -75,8 +82,11 @@ display_get_clipboard_files :: proc(allocator := context.temp_allocator) -> (pat
 			continue
 		}
 		url := intrinsics.objc_send(^NSURL, NSURL, "URLWithString:", url_str)
-		if url == nil {
+		if url == nil || !intrinsics.objc_send(bool, url, "isFileURL") {
 			continue
+		}
+		if fp := intrinsics.objc_send(^NSURL, url, "filePathURL"); fp != nil {
+			url = fp
 		}
 		path_ns := intrinsics.objc_send(^NSString, url, "path")
 		if path_ns == nil {
