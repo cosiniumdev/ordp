@@ -508,6 +508,7 @@ main :: proc() {
 			verbose:     bool,
 		}
 		for !sync.atomic_load(&g_shutdown) {
+			free_all(context.temp_allocator)
 			if !tls.listener_poll_accept(&ln, 200) {
 				continue
 			}
@@ -536,7 +537,9 @@ main :: proc() {
 			})
 			if th != nil {
 				th.data = pargs
-				th.init_context = context
+				// Leave init_context unset so core:thread creates & destroys a per-thread
+				// temp_allocator automatically, and Self_Cleanup detaches + frees ^Thread.
+				th.flags += {.Self_Cleanup}
 				thread.start(th)
 			} else {
 				tls.transport_close(&pargs.tr)
@@ -603,6 +606,7 @@ main :: proc() {
 	}
 
 	for !sync.atomic_load(&g_shutdown) {
+		free_all(context.temp_allocator)
 		when ODIN_OS == .Darwin {
 			macos_pump_runloop()
 		}
@@ -627,7 +631,9 @@ main :: proc() {
 		th := thread.create(client_thread_proc)
 		if th != nil {
 			th.data = targs
-			th.init_context = context
+			// Leave init_context unset so each client thread gets an isolated temp_allocator
+			// that core:thread destroys on exit, and Self_Cleanup detaches + frees ^Thread.
+			th.flags += {.Self_Cleanup}
 			thread.start(th)
 		} else {
 			tls.transport_close(&targs.tr)

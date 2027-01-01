@@ -202,7 +202,7 @@ main :: proc() {
 		th := thread.create(proxy_thread_proc)
 		if th != nil {
 			th.data = targs
-			th.init_context = context
+			th.flags += {.Self_Cleanup}
 			thread.start(th)
 		} else {
 			tls.transport_close(&targs.tr)

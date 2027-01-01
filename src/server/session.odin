@@ -399,19 +399,28 @@ handle_cliprdr_svc :: proc(s: ^Session, raw_svc: []u8) -> tls.Error {
 // ============================================================================
 
 @(private)
-session_alloc_framebuffer :: proc(s: ^Session, w, h: int) {
+session_set_dimensions :: proc(s: ^Session, w, h: int, alloc_fb := true) {
 	cw := clamp(w, 200, 8192) & ~int(1)
 	ch := clamp(h, 200, 8192)
 	s.width = cw
 	s.height = ch
 	delete(s.fb)
 	delete(s.prev_fb)
-	n := cw * ch * 4
-	s.fb = make([]u8, n)
-	s.prev_fb = make([]u8, n)
+	s.fb = nil
+	s.prev_fb = nil
+	if alloc_fb {
+		n := cw * ch * 4
+		s.fb = make([]u8, n)
+		s.prev_fb = make([]u8, n)
+	}
 	s.cursor_x = clamp(s.cursor_x, 0, cw - 1)
 	s.cursor_y = clamp(s.cursor_y, 0, ch - 1)
 	s.full_redraw = true
+}
+
+@(private)
+session_alloc_framebuffer :: proc(s: ^Session, w, h: int) {
+	session_set_dimensions(s, w, h, true)
 }
 
 @(private)
@@ -775,12 +784,13 @@ handle_egfx_client_pdu :: proc(s: ^Session, data: []u8) -> tls.Error {
 				}
 			}
 			// If a client does not support H.264 AVC420 while macOS opened in 420v zero-copy mode,
-			// fall back cleanly to BGRA capture for ZGFX tiles.
+			// fall back cleanly to BGRA capture for ZGFX tiles and allocate CPU framebuffers.
 			when ODIN_OS == .Darwin {
 				if s.use_mac && s.mac.zero_copy_nv12 && !s.avc420_enabled {
 					s.mac.zero_copy_nv12 = false
 					s.mac.last_reopen_try = {}
 					_, _ = macos_backend_reopen(&s.mac)
+					session_alloc_framebuffer(s, s.width, s.height)
 				}
 			}
 			if s.cfg.verbose {
@@ -1135,7 +1145,12 @@ handle_client_connection :: proc(
 	defer pdu.client_gcc_parsed_destroy(&gcc)
 
 	s.desktop_scale = gcc.desktop_scale_factor
-	session_alloc_framebuffer(&s, int(gcc.desktop_width), int(gcc.desktop_height))
+	when ODIN_OS == .Darwin {
+		// Defer allocating 66 MB 4K CPU framebuffers until we know whether macOS zero-copy 420v is active.
+		session_set_dimensions(&s, int(gcc.desktop_width), int(gcc.desktop_height), alloc_fb = (cfg.backend == .Test || cfg.encoder_mode == .None))
+	} else {
+		session_alloc_framebuffer(&s, int(gcc.desktop_width), int(gcc.desktop_height))
+	}
 	s.cursor_x = s.width / 2
 	s.cursor_y = s.height / 2
 
@@ -1239,12 +1254,15 @@ handle_client_connection :: proc(
 				s.use_mac = true
 				s.mac_dirty = true
 				s.attach_gen = s.mac.attach_gen
-				session_alloc_framebuffer(&s, s.mac.width, s.mac.height)
+				session_set_dimensions(&s, s.mac.width, s.mac.height, alloc_fb = !s.mac.zero_copy_nv12)
 			} else if cfg.backend == .MacOS {
 				fmt.eprintf("[ordpd] %s: failed to open macOS ScreenCaptureKit desktop backend\n", s.peer_ip)
 				return
 			} else {
 				fmt.eprintf("[ordpd] %s: ScreenCaptureKit unavailable; falling back to test-pattern backend\n", s.peer_ip)
+				if len(s.fb) < s.width * s.height * 4 {
+					session_alloc_framebuffer(&s, s.width, s.height)
+				}
 			}
 		}
 	} else {
@@ -1453,7 +1471,7 @@ handle_client_connection :: proc(
 					if reopen_ok {
 						if resized {
 							fmt.printf("[ordpd] %s: macOS display reconfigured -> %dx%d\n", s.peer_ip, s.mac.width, s.mac.height)
-							session_alloc_framebuffer(&s, s.mac.width, s.mac.height)
+							session_set_dimensions(&s, s.mac.width, s.mac.height, alloc_fb = !s.mac.zero_copy_nv12)
 							if s.avc420_enabled {
 								crf := s.cfg.crf if s.cfg.crf > 0 else 24
 								s.avc420_enabled = h264_encoder_init(&s.h264, s.width, s.height, s.cfg.encoder_mode, crf, s.cfg.verbose, s.cfg.vaapi_device)

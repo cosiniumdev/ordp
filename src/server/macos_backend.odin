@@ -1102,9 +1102,11 @@ macos_choose_capture_size :: proc(
 	return fit_capture_aspect(bw, bh, MACOS_MAX_CAPTURE_W, MACOS_MAX_CAPTURE_H)
 }
 
-// Pump the main-thread CoreFoundation RunLoop briefly so CoreGraphics/SkyLight processes
-// display reconfiguration events and never caches stale display IDs or backing modes.
+// Pump the main-thread CoreFoundation RunLoop briefly inside an autorelease pool so
+// CoreGraphics/SkyLight processes display reconfiguration events without leaking ObjC objects.
 macos_pump_runloop :: proc() {
+	pool := objc_autoreleasePoolPush()
+	defer objc_autoreleasePoolPop(pool)
 	_ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, 1)
 }
 
@@ -1877,6 +1879,8 @@ macos_poll_events :: proc(b: ^MacOS_Backend, allocator := context.temp_allocator
 
 	if !needs_reopen && time.tick_since(b.last_disp_check) >= 500 * time.Millisecond {
 		b.last_disp_check = time.tick_now()
+		dpool := objc_autoreleasePoolPush()
+		defer objc_autoreleasePoolPop(dpool)
 		macos_virtual_display_ensure_unified()
 		cur_id, cur_bounds, cur_pw, cur_ph := macos_query_main_display_geometry()
 		vdid := macos_virtual_display_active_id()
