@@ -46,37 +46,79 @@ SYSTEM_FONT_PATHS := [?]string {
 	"/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
 }
 
+@(private)
+Glyph_Cache_Key :: struct {
+	ch:       rune,
+	px_tenth: i32,
+}
+
+@(private)
+Glyph_Cache_Entry :: struct {
+	glyph_idx: c.int,
+	gw:        int,
+	gh:        int,
+	ix0:       int,
+	iy0:       int,
+	adv:       f32,
+	bitmap:    []u8,
+}
+
+@(private)
+GLYPH_CACHE_MAX_ENTRIES :: 512
+
 Dialog_Font :: struct {
-	ttf_bytes: []u8,
-	info:      stbtt.fontinfo,
-	has_ttf:   bool,
+	ttf_bytes:     []u8,
+	ttf_mmap:      bool,
+	info:          stbtt.fontinfo,
+	has_ttf:       bool,
+	has_kern:      bool,
+	ascent_scale1: f32,
+	glyph_cache:   map[Glyph_Cache_Key]Glyph_Cache_Entry,
+	allocator:     mem.Allocator,
 }
 
 dialog_font_load :: proc(allocator := context.allocator) -> (f: Dialog_Font) {
+	f.allocator = allocator
 	for path in SYSTEM_FONT_PATHS {
-		data, err := os.read_entire_file(path, allocator)
-		if err != nil || len(data) == 0 {
+		data, is_mmap, ok := font_file_map(path, allocator)
+		if !ok || len(data) == 0 {
 			continue
 		}
 		offset := stbtt.GetFontOffsetForIndex(raw_data(data), 0)
 		info: stbtt.fontinfo
 		if offset >= 0 && stbtt.InitFont(&info, raw_data(data), offset) {
 			f.ttf_bytes = data
+			f.ttf_mmap = is_mmap
 			f.info = info
 			f.has_ttf = true
+			f.has_kern = info.kern != 0
+			ascent, descent, line_gap: c.int
+			stbtt.GetFontVMetrics(&f.info, &ascent, &descent, &line_gap)
+			f.ascent_scale1 = f32(ascent) * stbtt.ScaleForPixelHeight(&f.info, 1.0)
+			f.glyph_cache = make(map[Glyph_Cache_Key]Glyph_Cache_Entry, 128, allocator)
 			return f
 		}
-		delete(data, allocator)
+		font_file_unmap(data, is_mmap, allocator)
 	}
 	return f
 }
 
 dialog_font_destroy :: proc(f: ^Dialog_Font, allocator := context.allocator) {
+	cache_alloc := f.allocator if f.allocator.procedure != nil else allocator
+	for _, entry in f.glyph_cache {
+		if len(entry.bitmap) > 0 {
+			delete(entry.bitmap, cache_alloc)
+		}
+	}
+	delete(f.glyph_cache)
+	f.glyph_cache = nil
 	if f.ttf_bytes != nil {
-		delete(f.ttf_bytes, allocator)
+		font_file_unmap(f.ttf_bytes, f.ttf_mmap, allocator)
 		f.ttf_bytes = nil
+		f.ttf_mmap = false
 	}
 	f.has_ttf = false
+	f.has_kern = false
 }
 
 // ============================================================================
@@ -98,11 +140,20 @@ canvas_scale :: #force_inline proc(cv: ^Canvas) -> f32 {
 
 @(private)
 canvas_clear :: proc(cv: ^Canvas, r, g, b: u8) {
-	for i := 0; i < len(cv.pixels); i += 4 {
-		cv.pixels[i + 0] = b
-		cv.pixels[i + 1] = g
-		cv.pixels[i + 2] = r
-		cv.pixels[i + 3] = 0xFF
+	when ODIN_ENDIAN == .Little {
+		n := len(cv.pixels) / 4
+		if n > 0 {
+			word := u32(b) | (u32(g) << 8) | (u32(r) << 16) | (u32(0xFF) << 24)
+			dst := slice.from_ptr(cast(^u32)raw_data(cv.pixels), n)
+			slice.fill(dst, word)
+		}
+	} else {
+		for i := 0; i < len(cv.pixels); i += 4 {
+			cv.pixels[i + 0] = b
+			cv.pixels[i + 1] = g
+			cv.pixels[i + 2] = r
+			cv.pixels[i + 3] = 0xFF
+		}
 	}
 }
 
@@ -308,6 +359,65 @@ canvas_draw_line_aa :: proc(cv: ^Canvas, ax, ay, bx, by, thickness: f32, r, g, b
 // ============================================================================
 
 @(private)
+font_get_glyph :: proc(
+	f: ^Dialog_Font,
+	ch: rune,
+	px_height_phys: f32,
+	scale: f32,
+	need_bitmap: bool,
+	glyph_scratch: ^[dynamic]u8,
+) -> (entry: Glyph_Cache_Entry, is_missing_arrow: bool) {
+	px_tenth := i32(math.round(px_height_phys * 10.0))
+	key := Glyph_Cache_Key{ch = ch, px_tenth = px_tenth}
+	if cached_entry, cached := f.glyph_cache[key]; cached {
+		if !need_bitmap || cached_entry.gw <= 0 || cached_entry.gh <= 0 || len(cached_entry.bitmap) >= cached_entry.gw * cached_entry.gh {
+			return cached_entry, false
+		}
+	}
+
+	gidx := stbtt.FindGlyphIndex(&f.info, ch)
+	if ch == '→' && gidx == 0 {
+		return {}, true
+	}
+
+	adv, lsb: c.int
+	stbtt.GetGlyphHMetrics(&f.info, gidx, &adv, &lsb)
+	ix0, iy0, ix1, iy1: c.int
+	stbtt.GetGlyphBitmapBox(&f.info, gidx, scale, scale, &ix0, &iy0, &ix1, &iy1)
+	gw := int(ix1 - ix0)
+	gh := int(iy1 - iy0)
+
+	entry = Glyph_Cache_Entry {
+		glyph_idx = gidx,
+		gw        = gw,
+		gh        = gh,
+		ix0       = int(ix0),
+		iy0       = int(iy0),
+		adv       = f32(adv) * scale,
+	}
+
+	cache_alloc := f.allocator if f.allocator.procedure != nil else context.allocator
+	if gw > 0 && gh > 0 {
+		if len(f.glyph_cache) < GLYPH_CACHE_MAX_ENTRIES {
+			bmp := make([]u8, gw * gh, cache_alloc)
+			stbtt.MakeGlyphBitmap(&f.info, raw_data(bmp), c.int(gw), c.int(gh), c.int(gw), scale, scale, gidx)
+			entry.bitmap = bmp
+			f.glyph_cache[key] = entry
+		} else if need_bitmap {
+			if glyph_scratch^ == nil {
+				glyph_scratch^ = make([dynamic]u8, 0, 4096, context.temp_allocator)
+			}
+			resize(glyph_scratch, gw * gh)
+			stbtt.MakeGlyphBitmap(&f.info, raw_data(glyph_scratch^), c.int(gw), c.int(gh), c.int(gw), scale, scale, gidx)
+			entry.bitmap = glyph_scratch[:]
+		}
+	} else if len(f.glyph_cache) < GLYPH_CACHE_MAX_ENTRIES {
+		f.glyph_cache[key] = entry
+	}
+	return entry, false
+}
+
+@(private)
 measure_text_px :: proc(f: ^Dialog_Font, px_height: f32, text: string) -> int {
 	if !f.has_ttf {
 		scale := max(int(px_height) / 8, 1)
@@ -315,20 +425,20 @@ measure_text_px :: proc(f: ^Dialog_Font, px_height: f32, text: string) -> int {
 	}
 	scale := stbtt.ScaleForPixelHeight(&f.info, px_height)
 	pen: f32 = 0
-	prev: rune = 0
+	prev_glyph: c.int = -1
+	scratch: [dynamic]u8
 	for r in text {
-		if r == '→' && stbtt.FindGlyphIndex(&f.info, r) == 0 {
+		entry, is_arrow := font_get_glyph(f, r, px_height, scale, false, &scratch)
+		if is_arrow {
 			pen += px_height * 0.85
-			prev = 0
+			prev_glyph = -1
 			continue
 		}
-		if prev != 0 {
-			pen += f32(stbtt.GetCodepointKernAdvance(&f.info, prev, r)) * scale
+		if f.has_kern && prev_glyph >= 0 && entry.glyph_idx > 0 {
+			pen += f32(stbtt.GetGlyphKernAdvance(&f.info, prev_glyph, entry.glyph_idx)) * scale
 		}
-		adv, lsb: c.int
-		stbtt.GetCodepointHMetrics(&f.info, r, &adv, &lsb)
-		pen += f32(adv) * scale
-		prev = r
+		pen += entry.adv
+		prev_glyph = entry.glyph_idx
 	}
 	return int(math.ceil(pen))
 }
@@ -353,17 +463,17 @@ draw_text_aa :: proc(
 	}
 
 	max_px_x := min(int(math.round(f32(clip_x1) * dpi)), cv.w) if clip_x1 >= 0 else cv.w
-	scale := stbtt.ScaleForPixelHeight(&f.info, px_height * dpi)
-	ascent, descent, line_gap: c.int
-	stbtt.GetFontVMetrics(&f.info, &ascent, &descent, &line_gap)
-	baseline := int(math.round(f32(y) * dpi)) + int(math.round(f32(ascent) * scale))
+	px_height_phys := px_height * dpi
+	scale := stbtt.ScaleForPixelHeight(&f.info, px_height_phys)
+	baseline := int(math.round(f32(y) * dpi)) + int(math.round(f.ascent_scale1 * px_height_phys))
 
 	pen := f32(x) * dpi
-	prev: rune = 0
-	glyph_scratch := make([dynamic]u8, 0, 4096, context.temp_allocator)
+	prev_glyph: c.int = -1
+	glyph_scratch: [dynamic]u8
 
 	for ch in text {
-		if ch == '→' && stbtt.FindGlyphIndex(&f.info, ch) == 0 {
+		entry, is_arrow := font_get_glyph(f, ch, px_height_phys, scale, true, &glyph_scratch)
+		if is_arrow {
 			// Crisp vector right-arrow fallback when the system TTF lacks U+2192.
 			aw := px_height * 0.85
 			lx := pen / dpi
@@ -374,36 +484,29 @@ draw_text_aa :: proc(
 				canvas_draw_line_aa(cv, lx + aw - 4.5, cy + 3.0, lx + aw - 1.5, cy, 1.3, r, g, b)
 			}
 			pen += aw * dpi
-			prev = 0
+			prev_glyph = -1
 			continue
 		}
-		if prev != 0 {
-			pen += f32(stbtt.GetCodepointKernAdvance(&f.info, prev, ch)) * scale
+
+		if f.has_kern && prev_glyph >= 0 && entry.glyph_idx > 0 {
+			pen += f32(stbtt.GetGlyphKernAdvance(&f.info, prev_glyph, entry.glyph_idx)) * scale
 		}
-		adv, lsb: c.int
-		stbtt.GetCodepointHMetrics(&f.info, ch, &adv, &lsb)
 
-		ix0, iy0, ix1, iy1: c.int
-		stbtt.GetCodepointBitmapBox(&f.info, ch, scale, scale, &ix0, &iy0, &ix1, &iy1)
-		gw := int(ix1 - ix0)
-		gh := int(iy1 - iy0)
-
-		if gw > 0 && gh > 0 {
-			resize(&glyph_scratch, gw * gh)
-			stbtt.MakeCodepointBitmap(&f.info, raw_data(glyph_scratch), c.int(gw), c.int(gh), c.int(gw), scale, scale, ch)
-			gx := int(math.round(pen)) + int(ix0)
-			gy := baseline + int(iy0)
-			for row in 0 ..< gh {
+		if entry.gw > 0 && entry.gh > 0 && len(entry.bitmap) >= entry.gw * entry.gh {
+			gx := int(math.round(pen)) + entry.ix0
+			gy := baseline + entry.iy0
+			for row in 0 ..< entry.gh {
 				py := gy + row
 				if py < 0 || py >= cv.h {
 					continue
 				}
-				for col in 0 ..< gw {
+				row_off := row * entry.gw
+				for col in 0 ..< entry.gw {
 					px := gx + col
 					if px < 0 || px >= max_px_x {
 						continue
 					}
-					cov := glyph_scratch[row * gw + col]
+					cov := entry.bitmap[row_off + col]
 					if cov != 0 {
 						canvas_blend_pixel(cv, px, py, r, g, b, cov)
 					}
@@ -411,8 +514,8 @@ draw_text_aa :: proc(
 			}
 		}
 
-		pen += f32(adv) * scale
-		prev = ch
+		pen += entry.adv
+		prev_glyph = entry.glyph_idx
 		if int(pen) >= max_px_x {
 			break
 		}

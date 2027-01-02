@@ -3,6 +3,7 @@ package display
 import "core:c"
 import "core:fmt"
 import "core:math"
+import "core:slice"
 import sdl "vendor:sdl3"
 
 // Semi-transparent HiDPI Diagnostics / Telemetry HUD rendered on top of the active RDP viewport.
@@ -32,13 +33,61 @@ Diag_Snapshot :: struct {
 	fullscreen_on: bool,
 }
 
+// Compute a fast 64-bit FNV-1a fingerprint of all visible fields in Diag_Snapshot
+// so idle ticks can skip HUD re-rasterization and full-window Metal presents when unchanged.
+diag_snapshot_hash :: proc(snap: ^Diag_Snapshot) -> u64 {
+	if snap == nil {
+		return 0
+	}
+	FNV_OFFSET :: u64(14695981039346656037)
+	FNV_PRIME  :: u64(1099511628211)
+	h := FNV_OFFSET
+	mix_bytes :: #force_inline proc(h: ^u64, data: []u8) {
+		for b in data {
+			h^ = (h^ ~ u64(b)) * FNV_PRIME
+		}
+		h^ = (h^ ~ 0xFF) * FNV_PRIME
+	}
+	mix_str :: #force_inline proc(h: ^u64, s: string) {
+		mix_bytes(h, transmute([]u8)s)
+	}
+	mix_str(&h, snap.host_port)
+	mix_str(&h, snap.tls_info)
+	mix_str(&h, snap.renderer_name)
+	mix_str(&h, snap.rdp_res)
+	mix_str(&h, snap.win_res)
+	mix_str(&h, snap.gfx_codec)
+	mix_str(&h, snap.decoder_name)
+	mix_str(&h, snap.perf_line)
+	mix_str(&h, snap.audio_state)
+	flags := u64(snap.frames_total) |
+		(u64(1 if snap.decoder_is_hw else 0) << 32) |
+		(u64(1 if snap.audio_on else 0) << 33) |
+		(u64(1 if snap.clipboard_on else 0) << 34) |
+		(u64(1 if snap.hidpi_on else 0) << 35) |
+		(u64(1 if snap.disp_ready else 0) << 36) |
+		(u64(1 if snap.grab_on else 0) << 37) |
+		(u64(1 if snap.fullscreen_on else 0) << 38)
+	h = (h ~ flags) * FNV_PRIME
+	return h
+}
+
 @(private)
 canvas_clear_rgba :: proc(cv: ^Canvas, r, g, b, a: u8) {
-	for i := 0; i < len(cv.pixels); i += 4 {
-		cv.pixels[i + 0] = b
-		cv.pixels[i + 1] = g
-		cv.pixels[i + 2] = r
-		cv.pixels[i + 3] = a
+	when ODIN_ENDIAN == .Little {
+		n := len(cv.pixels) / 4
+		if n > 0 {
+			word := u32(b) | (u32(g) << 8) | (u32(r) << 16) | (u32(a) << 24)
+			dst := slice.from_ptr(cast(^u32)raw_data(cv.pixels), n)
+			slice.fill(dst, word)
+		}
+	} else {
+		for i := 0; i < len(cv.pixels); i += 4 {
+			cv.pixels[i + 0] = b
+			cv.pixels[i + 1] = g
+			cv.pixels[i + 2] = r
+			cv.pixels[i + 3] = a
+		}
 	}
 }
 
@@ -178,5 +227,5 @@ window_host_update_diag_hud :: proc(w: ^Window_Host, snap: ^Diag_Snapshot, ui_sc
 		_ = draw_text_aa(&cv, w.font, 150, y, 11, frames_txt, 168, 176, 194, DIAG_HUD_W - 8)
 	}
 
-	_ = sdl.UpdateTexture(w.diag_tex, nil, raw_data(w.diag_pix), c.int(px_w * 4))
+	upload_streaming_rgba(w.diag_tex, w.diag_pix, px_w, px_h)
 }

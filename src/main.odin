@@ -133,7 +133,7 @@ frame_reader_compact :: proc(fr: ^Frame_Reader) {
 
 frame_reader_pump :: proc(fr: ^Frame_Reader, tr: ^tls.Transport) -> (ok: bool, got_bytes: int) {
 	frame_reader_compact(fr)
-	tmp: [32768]u8
+	tmp: [32768]u8 = ---
 	for got_bytes < 256 * 1024 {
 		n, err := tls.transport_read(tr, tmp[:])
 		if err == .Would_Block {
@@ -927,6 +927,8 @@ session_init_display :: proc(s: ^Session, cw: ^Client_Window, is_active: bool) {
 	dw := s.initial_rdp_w if s.initial_rdp_w >= 200 else s.profile.width
 	dh := s.initial_rdp_h if s.initial_rdp_h >= 200 else s.profile.height
 	s.disp = display.display_create(cw.host.renderer, dw, dh, is_active)
+	vp_w, vp_h := display.window_host_viewport_pixels(&cw.host)
+	display.display_set_viewport_pixels(&s.disp, vp_w, vp_h)
 	if h264_dec, dec_ok := video.h264_decoder_create(s.profile.hwaccel, s.verbose); dec_ok {
 		s.disp.video_decoder = h264_dec
 	}
@@ -1196,7 +1198,7 @@ app_tick_background :: proc(userdata: rawptr) {
 		for ti := len(cw.tabs) - 1; ti >= 0; ti -= 1 {
 			_ = session_drain_ui_events(cw.tabs[ti], app, cw)
 		}
-		app_present_window(cw)
+		_ = app_present_window(cw)
 	}
 }
 
@@ -1280,7 +1282,7 @@ app_build_diag_snapshot :: proc(cw: ^Client_Window, s: ^Session) -> display.Diag
 
 ARC_MAX_AUTO_RETRIES :: 5
 
-app_present_window :: proc(cw: ^Client_Window) {
+app_present_window :: proc(cw: ^Client_Window) -> bool {
 	tab_infos := make([]display.Tab_Info, len(cw.tabs), context.temp_allocator)
 	for s, i in cw.tabs {
 		snap := &s.ui_snap
@@ -1299,12 +1301,17 @@ app_present_window :: proc(cw: ^Client_Window) {
 	diag_ptr: ^display.Diag_Snapshot = nil
 	diag_snap: display.Diag_Snapshot
 	if cw.host.diag_visible && active != nil {
-		if time.tick_since(active.diag_last_refresh) >= 250 * time.Millisecond {
+		if cw.host.diag_dirty || cw.host.diag_tex == nil || !cw.host.diag_has_hash || time.tick_since(active.diag_last_refresh) >= 500 * time.Millisecond {
 			active.diag_last_refresh = time.tick_now()
-			cw.host.diag_dirty = true
+			diag_snap = app_build_diag_snapshot(cw, active)
+			h := display.diag_snapshot_hash(&diag_snap)
+			if !cw.host.diag_has_hash || h != cw.host.diag_last_hash {
+				cw.host.diag_last_hash = h
+				cw.host.diag_has_hash = true
+				cw.host.diag_dirty = true
+			}
+			diag_ptr = &diag_snap
 		}
-		diag_snap = app_build_diag_snapshot(cw, active)
-		diag_ptr = &diag_snap
 	}
 	banner_ptr: ^display.Reconnect_Banner_Info = nil
 	banner_info: display.Reconnect_Banner_Info
@@ -1327,7 +1334,7 @@ app_present_window :: proc(cw: ^Client_Window) {
 		banner_info = display.Reconnect_Banner_Info{visible = true, message = msg}
 		banner_ptr = &banner_info
 	}
-	display.window_host_present(&cw.host, active_disp, tab_infos, cw.active_tab, diag_ptr, banner_ptr)
+	return display.window_host_present(&cw.host, active_disp, tab_infos, cw.active_tab, diag_ptr, banner_ptr)
 }
 
 // Open a new connection interactively (with profile picker) and attach it as a tab or separate window.
@@ -1805,8 +1812,12 @@ main :: proc() {
 	// (Each session runs network/TLS/audio/clipboard/reconnect on its own isolated thread)
 	// ========================================================================
 
+	has_pending_ev := false
+	pending_ev: display.Raw_Event
+
 	for app.running && len(app.windows) > 0 {
 		free_all(context.temp_allocator)
+		display.clear_ui_wake_pending()
 		t0 := time.tick_now()
 
 		// 1. Drain UI frame/cursor/clipboard streams & status snapshots from all isolated sessions.
@@ -1838,11 +1849,25 @@ main :: proc() {
 		t1 := time.tick_now()
 
 		// 2. Poll SDL3 events and route to the target window & active tab.
+		had_sdl_activity := false
 		for {
-			raw_ev, has_ev := display.poll_raw_event()
+			raw_ev: display.Raw_Event
+			has_ev: bool
+			if has_pending_ev {
+				raw_ev = pending_ev
+				has_ev = true
+				has_pending_ev = false
+			} else {
+				raw_ev, has_ev = display.poll_raw_event()
+			}
 			if !has_ev {
 				break
 			}
+			if display.is_ui_wake_event(&raw_ev) {
+				had_ui_activity = true
+				continue
+			}
+			had_sdl_activity = true
 			wid := display.event_window_id(&raw_ev)
 			cw := app_find_window_by_id(&app, u32(wid))
 			active := client_window_active_session(cw)
@@ -1884,6 +1909,8 @@ main :: proc() {
 					display.window_host_close_menu(&cw.host, active_disp)
 					display.window_host_on_resize(&cw.host, aev.new_w, aev.new_h)
 					if active != nil {
+						vp_w, vp_h := display.window_host_viewport_pixels(&cw.host)
+						display.display_set_viewport_pixels(&active.disp, vp_w, vp_h)
 						active.disp.dirty = true
 						if active.lock_resolution && !cw.host.fullscreen {
 							cw.aspect_snap_pending = true
@@ -2126,6 +2153,7 @@ main :: proc() {
 		t2 := time.tick_now()
 
 		// 3. Present all dirty windows.
+		had_present := false
 		for cw in app.windows {
 			if cw.aspect_snap_pending && time.tick_since(cw.aspect_snap_at) >= 120 * time.Millisecond {
 				cw.aspect_snap_pending = false
@@ -2134,14 +2162,18 @@ main :: proc() {
 					s.disp.dirty = true
 				}
 			}
-			app_present_window(cw)
+			if app_present_window(cw) {
+				had_present = true
+			}
 		}
 		t3 := time.tick_now()
 
 		total_ms := time.duration_milliseconds(time.tick_diff(t0, t3))
-		for cw in app.windows {
-			if active := client_window_active_session(cw); active != nil {
-				active.diag_last_tick_ms = total_ms
+		if had_ui_activity || had_sdl_activity || had_present {
+			for cw in app.windows {
+				if active := client_window_active_session(cw); active != nil {
+					active.diag_last_tick_ms = total_ms
+				}
 			}
 		}
 		if app.verbose && total_ms >= 150.0 {
@@ -2153,8 +2185,23 @@ main :: proc() {
 				time.duration_milliseconds(time.tick_diff(t2, t3)),
 			)
 		}
-		if !had_ui_activity {
-			time.sleep(2 * time.Millisecond)
+		if !had_ui_activity && !has_pending_ev {
+			wait_ms: i32 = 500
+			for cw in app.windows {
+				if cw.aspect_snap_pending {
+					rem := 120 - int(time.duration_milliseconds(time.tick_since(cw.aspect_snap_at)))
+					wait_ms = min(wait_ms, i32(clamp(rem, 5, 120)))
+				}
+				if active := client_window_active_session(cw); active != nil {
+					if active.ui_snap.reconnecting && active.ui_snap.reconnect_auto && !active.ui_snap.reconnect_in_flight {
+						wait_ms = min(wait_ms, 250)
+					}
+				}
+			}
+			if ev, got_ev := display.wait_raw_event(wait_ms); got_ev && !display.is_ui_wake_event(&ev) {
+				pending_ev = ev
+				has_pending_ev = true
+			}
 		}
 	}
 }

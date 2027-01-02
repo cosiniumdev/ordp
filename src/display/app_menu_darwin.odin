@@ -254,3 +254,17 @@ app_menu_sync_state :: proc(diag_on, clip_on, fs_on, grab_on: bool) {
 		intrinsics.objc_send(nil, g_item_grab, "setState:", c.long(1 if grab_on else 0))
 	}
 }
+
+// Configure CAMetalLayer for double-buffering (2 drawables instead of default 3),
+// cutting viewport swapchain IOSurface memory by ~33% (~31 MB at 4K Retina) while
+// preserving full native Retina DPI sharpness.
+metal_configure_layer :: proc(layer: rawptr) {
+	if layer == nil {
+		return
+	}
+	obj := cast(^NSObject)layer
+	sel := objc.sel_registerName("setMaximumDrawableCount:")
+	if intrinsics.objc_send(u8, obj, "respondsToSelector:", sel) != 0 {
+		intrinsics.objc_send(nil, obj, "setMaximumDrawableCount:", c.ulong(2))
+	}
+}

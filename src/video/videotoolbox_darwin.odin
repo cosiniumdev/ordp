@@ -207,9 +207,12 @@ VT_H264 :: struct {
 
 @(rodata)
 vt_vtable := display.Video_Decoder_VTable {
-	decode_h264    = vt_decode_h264,
-	destroy_stream = vt_destroy_stream,
-	destroy        = vt_destroy,
+	decode_h264           = vt_decode_h264,
+	release_frame         = vt_release_frame,
+	retain_native_pixbuf  = vt_retain_pixbuf_raw,
+	release_native_pixbuf = vt_release_pixbuf_raw,
+	destroy_stream        = vt_destroy_stream,
+	destroy               = vt_destroy,
 }
 
 @(private)
@@ -423,9 +426,13 @@ vt_decode_h264 :: proc(raw_ctx: rawptr, stream_id: u32, annexb: []u8) -> (out: d
 	sd.has_frame = false
 	sd.last_status = 0
 	info_flags: VTDecodeInfoFlags
-	// Synchronous decode (decodeFlags = 0) guarantees low-latency immediate frame output for RDP FrameAck.
+	// Synchronous decode (decodeFlags = 0) invokes vt_output_callback before returning;
+	// only issue WaitForAsynchronousFrames if a delayed frame didn't emit inline, avoiding
+	// a redundant second synchronous XPC round-trip to VTDecoderXPCService on every frame.
 	dec_status := VTDecompressionSessionDecodeFrame(sd.session, sample_buf, 0, rawptr(sd), &info_flags)
-	_ = VTDecompressionSessionWaitForAsynchronousFrames(sd.session)
+	if dec_status == 0 && !sd.has_frame {
+		_ = VTDecompressionSessionWaitForAsynchronousFrames(sd.session)
+	}
 	if dec_status != 0 || !sd.has_frame || sd.cur_pixbuf == nil {
 		if st.verbose {
 			fmt.eprintf("[video] VideoToolbox decode failed (status=%d, cb_status=%d)\n", dec_status, sd.last_status)
@@ -455,14 +462,41 @@ vt_decode_h264 :: proc(raw_ctx: rawptr, stream_id: u32, annexb: []u8) -> (out: d
 	}
 
 	return display.Decoded_Frame {
-		format   = .NV12,
-		width    = w,
-		height   = h,
-		y_plane  = y_ptr[:y_pitch * h],
-		y_pitch  = y_pitch,
-		uv_plane = uv_ptr[:uv_pitch * ((h + 1) / 2)],
-		uv_pitch = uv_pitch,
+		format        = .NV12,
+		width         = w,
+		height        = h,
+		native_pixbuf = rawptr(pb),
+		y_plane       = y_ptr[:y_pitch * h],
+		y_pitch       = y_pitch,
+		uv_plane      = uv_ptr[:uv_pitch * ((h + 1) / 2)],
+		uv_pitch      = uv_pitch,
 	}, true
+}
+
+@(private)
+vt_retain_pixbuf_raw :: proc(pb: rawptr) -> rawptr {
+	if pb == nil {
+		return nil
+	}
+	return rawptr(CVPixelBufferRetain(CVPixelBufferRef(pb)))
+}
+
+@(private)
+vt_release_pixbuf_raw :: proc(pb: rawptr) {
+	if pb != nil {
+		CVPixelBufferRelease(CVPixelBufferRef(pb))
+	}
+}
+
+@(private)
+vt_release_frame :: proc(raw_ctx: rawptr, stream_id: u32) {
+	if raw_ctx == nil {
+		return
+	}
+	st := cast(^VT_H264)raw_ctx
+	if sd, ok := st.streams[stream_id]; ok {
+		vt_release_pixbuf(sd)
+	}
 }
 
 @(private)

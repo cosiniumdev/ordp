@@ -216,6 +216,7 @@ session_push_ui_event :: proc(s: ^Session, ev: Session_UI_Event) {
 	sync.mutex_lock(&s.ui_mu)
 	append(&s.ui_events, ev)
 	sync.mutex_unlock(&s.ui_mu)
+	display.wake_ui_loop()
 }
 
 @(private)
@@ -277,6 +278,7 @@ session_publish_snapshot :: proc(s: ^Session) {
 	}
 	s.snap_dirty = true
 	sync.mutex_unlock(&s.ui_mu)
+	display.wake_ui_loop()
 }
 
 // ============================================================================
@@ -520,10 +522,16 @@ session_drain_ui_events :: proc(s: ^Session, app: ^App, cw: ^Client_Window) -> (
 	prev_attempt := s.ui_snap.reconnect_attempt
 	prev_clip_en := s.ui_snap.clipboard_enabled
 	prev_audio_neg := s.ui_snap.audio_negotiated
+	prev_fps := s.ui_snap.diag_fps
+	prev_kbps := s.ui_snap.diag_kbps
+	prev_frames := s.ui_snap.frames_decoded
 	if session_refresh_ui_snapshot(s) {
 		if prev_conn != s.ui_snap.connected || prev_reconn != s.ui_snap.reconnecting ||
 		   prev_clip_en != s.ui_snap.clipboard_enabled || prev_audio_neg != s.ui_snap.audio_negotiated {
 			cw.host.tab_bar_dirty = true
+			cw.host.diag_dirty = true
+		}
+		if cw.host.diag_visible && (prev_fps != s.ui_snap.diag_fps || prev_kbps != s.ui_snap.diag_kbps || prev_frames != s.ui_snap.frames_decoded) {
 			cw.host.diag_dirty = true
 		}
 		if prev_reconn != s.ui_snap.reconnecting || prev_in_flight != s.ui_snap.reconnect_in_flight ||
@@ -1079,20 +1087,24 @@ session_worker_handle_egfx :: proc(s: ^Session, raw_dvc: []u8) {
 }
 
 @(private)
-session_worker_pump_network :: proc(s: ^Session) -> (alive: bool) {
+session_worker_pump_network :: proc(s: ^Session, read_socket: bool) -> (alive: bool) {
 	if !s.connected {
 		return false
 	}
-	pump_ok, got_bytes := frame_reader_pump(&s.fr, &s.tr)
-	s.rx_bytes_window += got_bytes
-	if !pump_ok {
-		fmt.printf("[ordp] (%s) connection closed\n", s.label)
-		s.connected = false
-		return false
+	got_bytes := 0
+	if read_socket {
+		pump_ok: bool
+		pump_ok, got_bytes = frame_reader_pump(&s.fr, &s.tr)
+		s.rx_bytes_window += got_bytes
+		if !pump_ok {
+			fmt.printf("[ordp] (%s) connection closed\n", s.label)
+			s.connected = false
+			return false
+		}
 	}
 
 	packets_this_tick := 0
-	for packets_this_tick < 128 {
+	for packets_this_tick < 128 && s.fr.read_pos < len(s.fr.buf) {
 		kind := frame_reader_next(&s.fr, &s.frame_payload)
 		if kind == .None {
 			break
@@ -1349,12 +1361,18 @@ session_worker_pump_network :: proc(s: ^Session) -> (alive: bool) {
 
 	stat_elapsed := time.duration_seconds(time.tick_since(s.stat_window_start))
 	if stat_elapsed >= 0.5 {
-		s.diag_fps = f64(s.frames_window) / stat_elapsed
-		s.diag_kbps = (f64(s.rx_bytes_window) / 1024.0) / stat_elapsed
+		new_fps := f64(s.frames_window) / stat_elapsed
+		new_kbps := (f64(s.rx_bytes_window) / 1024.0) / stat_elapsed
+		changed := s.frames_window > 0 || s.rx_bytes_window > 0 ||
+		           s.diag_fps != new_fps || s.diag_kbps != new_kbps
+		s.diag_fps = new_fps
+		s.diag_kbps = new_kbps
 		s.frames_window = 0
 		s.rx_bytes_window = 0
 		s.stat_window_start = time.tick_now()
-		session_publish_snapshot(s)
+		if changed {
+			session_publish_snapshot(s)
+		}
 	}
 
 	return true
@@ -1654,6 +1672,8 @@ session_worker_main :: proc(raw: rawptr) {
 		wake_rd = int(s.wake_fds[0])
 	}
 	last_clip_ttl_check := time.tick_now()
+	net_ready := true
+	wake_only := false
 
 	for !sync.atomic_load(&s.stop_flag) {
 		free_all(context.temp_allocator)
@@ -1662,7 +1682,7 @@ session_worker_main :: proc(raw: rawptr) {
 			break
 		}
 
-		if s.clipboard_ttl > 0 && time.tick_since(last_clip_ttl_check) >= time.Second {
+		if !wake_only && s.clipboard_ttl > 0 && time.tick_since(last_clip_ttl_check) >= time.Second {
 			last_clip_ttl_check = time.tick_now()
 			clr_loc, clr_rem := cliprdr.client_expire_if_needed(&s.clip, s.clipboard_ttl)
 			if clr_rem {
@@ -1673,47 +1693,62 @@ session_worker_main :: proc(raw: rawptr) {
 		}
 
 		if s.connected {
-			if !session_worker_pump_network(s) {
-				if sync.atomic_load(&s.stop_flag) {
-					break
-				}
-				if s.graceful_close {
-					session_publish_snapshot(s)
-					// Stay parked cleanly until the UI shell closes this tab and signals Stop.
-					_, _ = tls.transport_poll_with_wake(nil, wake_rd, 50)
-					session_drain_wake_pipe(s)
+			need_pump := net_ready || !wake_only || s.fr.read_pos < len(s.fr.buf) || s.pending_resize || s.resize_in_flight
+			if need_pump {
+				if !session_worker_pump_network(s, net_ready) {
+					net_ready = false
+					wake_only = false
+					if sync.atomic_load(&s.stop_flag) {
+						break
+					}
+					if s.graceful_close {
+						session_publish_snapshot(s)
+						// Stay parked cleanly until the UI shell closes this tab and signals Stop.
+						_, _ = tls.transport_poll_with_wake(nil, wake_rd, 250)
+						session_drain_wake_pipe(s)
+						continue
+					}
+					session_worker_enter_reconnect(s)
 					continue
 				}
-				session_worker_enter_reconnect(s)
-				continue
 			}
 
-			session_worker_pump_audin(s)
+			if !wake_only {
+				session_worker_pump_audin(s)
+				audio.player_pause_if_idle(&s.audio_player)
+			}
 
 			// Sleep efficiently until network data arrives, UI sends a command, or a timer needs ticking.
-			timeout_ms := 16
+			timeout_ms := 500
 			if s.pending_resize || (s.mic_attached && s.has_audin_dvc && s.audin_client.is_open) {
 				timeout_ms = 10
+			} else if s.resize_in_flight || audio.player_is_active(&s.audio_player) ||
+			          s.diag_fps > 0 || s.diag_kbps > 0 || s.frames_window > 0 || s.rx_bytes_window > 0 {
+				timeout_ms = 200
 			}
-			_, wake_ready := tls.transport_poll_with_wake(&s.tr, wake_rd, timeout_ms)
+			wake_ready: bool
+			net_ready, wake_ready = tls.transport_poll_with_wake(&s.tr, wake_rd, timeout_ms)
 			if wake_ready {
 				session_drain_wake_pipe(s)
 			}
+			wake_only = wake_ready && !net_ready
 		} else if s.reconnecting {
+			wake_only = false
 			should_try := s.reconnect_now ||
 				(s.reconnect_auto && s.reconnect_attempt < ARC_MAX_AUTO_RETRIES &&
 				 time.tick_diff(s.reconnect_next_at, time.tick_now()) >= 0)
 			if should_try {
 				s.reconnect_now = false
 				session_worker_attempt_reconnect(s)
+				net_ready = s.connected
 			} else {
-				_, wake_ready := tls.transport_poll_with_wake(nil, wake_rd, 100)
+				_, wake_ready := tls.transport_poll_with_wake(nil, wake_rd, 250)
 				if wake_ready {
 					session_drain_wake_pipe(s)
 				}
 			}
 		} else {
-			_, wake_ready := tls.transport_poll_with_wake(nil, wake_rd, 50)
+			_, wake_ready := tls.transport_poll_with_wake(nil, wake_rd, 250)
 			if wake_ready {
 				session_drain_wake_pipe(s)
 			}

@@ -36,6 +36,7 @@ app_menu_push_action :: proc "c" (act: App_Menu_Action) {
 	}
 	g_menu_queue[g_menu_tail] = act
 	g_menu_tail = next
+	wake_ui_loop()
 }
 
 app_menu_poll_action :: proc() -> (act: App_Menu_Action, ok: bool) {

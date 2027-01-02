@@ -1,5 +1,6 @@
 package display
 
+import "base:intrinsics"
 import "core:c"
 import "core:fmt"
 import "core:math"
@@ -20,9 +21,11 @@ Decoded_Pixel_Format :: enum {
 }
 
 Decoded_Frame :: struct {
-	format:   Decoded_Pixel_Format,
-	width:    int,
-	height:   int,
+	format:        Decoded_Pixel_Format,
+	width:         int,
+	height:        int,
+	// Optional OS hardware pixel buffer (e.g. macOS CVPixelBufferRef) for zero-copy GPU texture wrap.
+	native_pixbuf: rawptr,
 	// For BGRA32: data + stride.
 	bgra:     []u8,
 	stride:   int,
@@ -40,9 +43,15 @@ Decoded_Frame :: struct {
 
 Video_Decoder_VTable :: struct {
 	// stream_id encodes (u32(surface_id) << 1) | view (0 = main/luma, 1 = aux/chroma for AVC444).
-	decode_h264:    proc(ctx: rawptr, stream_id: u32, annexb: []u8) -> (Decoded_Frame, bool),
-	destroy_stream: proc(ctx: rawptr, stream_id: u32),
-	destroy:        proc(ctx: rawptr),
+	decode_h264:           proc(ctx: rawptr, stream_id: u32, annexb: []u8) -> (Decoded_Frame, bool),
+	// Optional hook to immediately unlock/release the last decoded buffer (e.g. CVPixelBuffer/IOSurface)
+	// once the Display has copied/wrapped it, preventing idle frames from pinning decoder pool surfaces.
+	release_frame:         proc(ctx: rawptr, stream_id: u32),
+	// Optional retain/release for zero-copy hardware pixel buffers held by Display textures.
+	retain_native_pixbuf:  proc(pb: rawptr) -> rawptr,
+	release_native_pixbuf: proc(pb: rawptr),
+	destroy_stream:        proc(ctx: rawptr, stream_id: u32),
+	destroy:               proc(ctx: rawptr),
 }
 
 Video_Decoder :: struct {
@@ -71,7 +80,9 @@ Surface :: struct {
 	mapped:        bool,
 	origin_x:      int,
 	origin_y:      int,
-	texture:       ^sdl.Texture,
+	texture:            ^sdl.Texture,
+	native_pixbuf:      rawptr, // Retained CVPixelBufferRef backing zero-copy Metal texture
+	prev_native_pixbuf: rawptr, // Previous frame's CVPixelBufferRef held 1 frame for in-flight GPU read safety
 	// CPU shadow buffer for SolidFill / partial rect updates / SurfaceToSurface / AVC444 compositing
 	pixels:           []u8,
 	dirty_x0:         int,
@@ -153,6 +164,8 @@ Display :: struct {
 	renderer:       ^sdl.Renderer, // Non-owning pointer to parent Window_Host.renderer
 	width:          int,
 	height:         int,
+	viewport_px_w:  int, // Client RDP viewport width in physical backing pixels (0 = unconstrained)
+	viewport_px_h:  int, // Client RDP viewport height in physical backing pixels (0 = unconstrained)
 	surfaces:       map[u16]Surface,
 	cursors:        map[u16]^sdl.Cursor,
 	default_cursor: ^sdl.Cursor,
@@ -168,10 +181,64 @@ Display :: struct {
 	has_video_frame:   bool,
 	dirty:             bool,
 	in_egfx_frame:     bool, // True between EGFX CMD_STARTFRAME and CMD_ENDFRAME to prevent tearing/partial-tile presents
-	stale_texture:     ^sdl.Texture, // Previous mapped surface texture kept stretched during resize until first new frame arrives
-	stale_w:           int,
-	stale_h:           int,
-	allocator:         mem.Allocator,
+	stale_texture:       ^sdl.Texture, // Previous mapped surface texture kept stretched during resize until first new frame arrives
+	stale_native_pixbuf: rawptr,       // Retained CVPixelBufferRef if stale_texture is zero-copy Metal backed
+	stale_w:             int,
+	stale_h:             int,
+	allocator:           mem.Allocator,
+}
+
+@(private)
+release_native_pixbuf_ptr :: proc(d: ^Display, pb: ^rawptr) {
+	if pb^ != nil {
+		if d.video_decoder.vtable != nil && d.video_decoder.vtable.release_native_pixbuf != nil {
+			d.video_decoder.vtable.release_native_pixbuf(pb^)
+		}
+		pb^ = nil
+	}
+}
+
+@(private)
+surface_release_native_pixbufs :: proc(d: ^Display, s: ^Surface) {
+	release_native_pixbuf_ptr(d, &s.native_pixbuf)
+	release_native_pixbuf_ptr(d, &s.prev_native_pixbuf)
+}
+
+display_release_stale_texture :: proc(d: ^Display) {
+	if d == nil {
+		return
+	}
+	if d.stale_texture != nil {
+		sdl.DestroyTexture(d.stale_texture)
+		d.stale_texture = nil
+	}
+	release_native_pixbuf_ptr(d, &d.stale_native_pixbuf)
+	d.stale_w = 0
+	d.stale_h = 0
+}
+
+@(private)
+create_metal_pixelbuffer_texture :: proc(
+	ren: ^sdl.Renderer,
+	width, height: int,
+	pb: rawptr,
+) -> ^sdl.Texture {
+	if ren == nil || pb == nil || width <= 0 || height <= 0 {
+		return nil
+	}
+	props := sdl.CreateProperties()
+	defer sdl.DestroyProperties(props)
+	_ = sdl.SetNumberProperty(props, sdl.PROP_TEXTURE_CREATE_FORMAT_NUMBER, i64(sdl.PixelFormat.NV12))
+	_ = sdl.SetNumberProperty(props, sdl.PROP_TEXTURE_CREATE_ACCESS_NUMBER, i64(sdl.TextureAccess.STATIC))
+	_ = sdl.SetNumberProperty(props, sdl.PROP_TEXTURE_CREATE_WIDTH_NUMBER, i64(width))
+	_ = sdl.SetNumberProperty(props, sdl.PROP_TEXTURE_CREATE_HEIGHT_NUMBER, i64(height))
+	_ = sdl.SetNumberProperty(props, sdl.PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, i64(sdl.Colorspace.BT709_FULL))
+	_ = sdl.SetPointerProperty(props, sdl.PROP_TEXTURE_CREATE_METAL_PIXELBUFFER_POINTER, pb)
+	tex := sdl.CreateTextureWithProperties(ren, props)
+	if tex != nil {
+		_ = sdl.SetTextureScaleMode(tex, .LINEAR)
+	}
+	return tex
 }
 
 @(private)
@@ -226,18 +293,14 @@ display_attach_renderer :: proc(d: ^Display, new_renderer: ^sdl.Renderer) {
 		return
 	}
 	d.renderer = new_renderer
-	if d.stale_texture != nil {
-		sdl.DestroyTexture(d.stale_texture)
-		d.stale_texture = nil
-		d.stale_w = 0
-		d.stale_h = 0
-	}
+	display_release_stale_texture(d)
 	for id, _ in d.surfaces {
 		s := &d.surfaces[id]
 		if s.texture != nil {
 			sdl.DestroyTexture(s.texture)
 			s.texture = nil
 		}
+		surface_release_native_pixbufs(d, s)
 		if d.renderer != nil && s.pixels != nil && s.width > 0 && s.height > 0 {
 			s.texture = create_streaming_texture(d.renderer, .ARGB8888, s.width, s.height)
 			s.tex_width = s.width
@@ -251,18 +314,13 @@ display_attach_renderer :: proc(d: ^Display, new_renderer: ^sdl.Renderer) {
 }
 
 display_destroy :: proc(d: ^Display) {
-	if d.video_decoder.vtable != nil && d.video_decoder.vtable.destroy != nil {
-		d.video_decoder.vtable.destroy(d.video_decoder.ctx)
-	}
-	if d.stale_texture != nil {
-		sdl.DestroyTexture(d.stale_texture)
-		d.stale_texture = nil
-	}
+	display_release_stale_texture(d)
 	for _, s_val in d.surfaces {
 		s := s_val
 		if s.texture != nil {
 			sdl.DestroyTexture(s.texture)
 		}
+		surface_release_native_pixbufs(d, &s)
 		if s.pixels != nil {
 			delete(s.pixels, d.allocator)
 		}
@@ -271,6 +329,9 @@ display_destroy :: proc(d: ^Display) {
 		}
 	}
 	delete(d.surfaces)
+	if d.video_decoder.vtable != nil && d.video_decoder.vtable.destroy != nil {
+		d.video_decoder.vtable.destroy(d.video_decoder.ctx)
+	}
 	for _, cur in d.cursors {
 		if cur != nil {
 			sdl.DestroyCursor(cur)
@@ -278,6 +339,14 @@ display_destroy :: proc(d: ^Display) {
 	}
 	delete(d.cursors)
 	delete(d.pressed_keys)
+}
+
+display_set_viewport_pixels :: proc(d: ^Display, vp_w, vp_h: int) {
+	if d == nil || vp_w <= 0 || vp_h <= 0 {
+		return
+	}
+	d.viewport_px_w = vp_w
+	d.viewport_px_h = vp_h
 }
 
 display_reset_graphics :: proc(d: ^Display, width, height: int) {
@@ -511,6 +580,7 @@ surface_ensure_bgra :: proc(d: ^Display, s: ^Surface) -> (recreated: bool) {
 		if s.texture != nil {
 			sdl.DestroyTexture(s.texture)
 		}
+		surface_release_native_pixbufs(d, s)
 		s.texture = create_streaming_texture(d.renderer, .ARGB8888, s.width, s.height)
 		s.tex_width = s.width
 		s.tex_height = s.height
@@ -556,15 +626,19 @@ display_delete_surface :: proc(d: ^Display, surface_id: u16) {
 			if surface_id != PRIMARY_FALLBACK_SURFACE_ID && s.mapped {
 				// Keep the last visible surface texture stretched across the viewport during resize
 				// until the newly created surface receives its first frame (prevents blackout flash).
-				if d.stale_texture != nil {
-					sdl.DestroyTexture(d.stale_texture)
-				}
+				display_release_stale_texture(d)
 				d.stale_texture = s.texture
+				d.stale_native_pixbuf = s.native_pixbuf
+				s.native_pixbuf = nil
+				release_native_pixbuf_ptr(d, &s.prev_native_pixbuf)
 				d.stale_w = min(s.width, s.tex_width)
 				d.stale_h = min(s.height, s.tex_height)
 			} else {
 				sdl.DestroyTexture(s.texture)
+				surface_release_native_pixbufs(d, &s)
 			}
+		} else {
+			surface_release_native_pixbufs(d, &s)
 		}
 		if s.pixels != nil {
 			delete(s.pixels, d.allocator)
@@ -699,7 +773,50 @@ display_update_rect_bgra :: proc(
 	d.dirty = true
 }
 
-// Blit a hardware-decoded NV12 frame directly into an SDL3 NV12 texture (zero CPU YUV->RGB conversion).
+// Wrap a hardware-decoded macOS CVPixelBuffer directly as a zero-copy Metal NV12 SDL_Texture.
+// Eliminates both CPU NV12 pixel copies/scaling and SDL_LockTexture Metal staging buffers (0% CPU,
+// 0 duplicate GPU texture allocation); GPU Metal sampler scales to any viewport size for free.
+display_update_nv12_native :: proc(
+	d: ^Display,
+	surface_id: u16,
+	width, height: int,
+	pb: rawptr,
+) -> bool {
+	if d == nil || pb == nil || d.renderer == nil || d.video_decoder.vtable == nil ||
+	   d.video_decoder.vtable.retain_native_pixbuf == nil || d.video_decoder.vtable.release_native_pixbuf == nil {
+		return false
+	}
+	s, ok := &d.surfaces[surface_id]
+	if !ok {
+		return false
+	}
+	tex := create_metal_pixelbuffer_texture(d.renderer, width, height, pb)
+	if tex == nil {
+		return false
+	}
+	retained := d.video_decoder.vtable.retain_native_pixbuf(pb)
+	if retained == nil {
+		sdl.DestroyTexture(tex)
+		return false
+	}
+	if s.texture != nil {
+		sdl.DestroyTexture(s.texture)
+	}
+	// Keep previous frame's CVPixelBuffer alive one extra frame so any in-flight Metal draw completes safely.
+	release_native_pixbuf_ptr(d, &s.prev_native_pixbuf)
+	s.prev_native_pixbuf = s.native_pixbuf
+	s.native_pixbuf = retained
+	s.texture = tex
+	s.tex_width = width
+	s.tex_height = height
+	s.mode = .NV12
+	s.has_dirty = false
+	d.dirty = true
+	return true
+}
+
+// Blit a hardware-decoded NV12 frame into an SDL3 NV12 texture (zero CPU YUV->RGB conversion).
+// Metal GPU bilinear sampling scales to the client viewport with 0% CPU overhead.
 display_update_nv12 :: proc(
 	d: ^Display,
 	surface_id: u16,
@@ -713,10 +830,11 @@ display_update_nv12 :: proc(
 	if !ok {
 		return
 	}
-	if s.mode != .NV12 || s.tex_width != width || s.tex_height != height {
+	if s.mode != .NV12 || s.texture == nil || s.native_pixbuf != nil || s.tex_width != width || s.tex_height != height {
 		if s.texture != nil {
 			sdl.DestroyTexture(s.texture)
 		}
+		surface_release_native_pixbufs(d, s)
 		s.texture = create_streaming_texture(d.renderer, .NV12, width, height, true)
 		s.tex_width = width
 		s.tex_height = height
@@ -780,10 +898,11 @@ display_update_yuv420p :: proc(
 	if !ok {
 		return
 	}
-	if s.mode != .YUV420P || s.tex_width != width || s.tex_height != height {
+	if s.mode != .YUV420P || s.texture == nil || s.native_pixbuf != nil || s.tex_width != width || s.tex_height != height {
 		if s.texture != nil {
 			sdl.DestroyTexture(s.texture)
 		}
+		surface_release_native_pixbufs(d, s)
 		s.texture = create_streaming_texture(d.renderer, .IYUV, width, height, true)
 		s.tex_width = width
 		s.tex_height = height
@@ -866,11 +985,16 @@ display_handle_wire_to_surface :: proc(d: ^Display, w2s: egfx.Wire_To_Surface_1)
 		if !ok {
 			return
 		}
+		defer if d.video_decoder.vtable.release_frame != nil {
+			d.video_decoder.vtable.release_frame(d.video_decoder.ctx, stream_id)
+		}
 		d.last_frame_format = frame.format
 		d.has_video_frame = true
 		switch frame.format {
 		case .NV12:
-			display_update_nv12(d, w2s.surface_id, frame.width, frame.height, frame.y_plane, frame.y_pitch, frame.uv_plane, frame.uv_pitch)
+			if !display_update_nv12_native(d, w2s.surface_id, frame.width, frame.height, frame.native_pixbuf) {
+				display_update_nv12(d, w2s.surface_id, frame.width, frame.height, frame.y_plane, frame.y_pitch, frame.uv_plane, frame.uv_pitch)
+			}
 		case .YUV420P:
 			display_update_yuv420p(d, w2s.surface_id, frame.width, frame.height, frame.y_plane, frame.y_pitch, frame.u_plane, frame.u_pitch, frame.v_plane, frame.v_pitch)
 		case .BGRA32:
@@ -906,6 +1030,9 @@ display_handle_wire_to_surface :: proc(d: ^Display, w2s: egfx.Wire_To_Surface_1)
 			if !ok {
 				return
 			}
+			defer if d.video_decoder.vtable.release_frame != nil {
+				d.video_decoder.vtable.release_frame(d.video_decoder.ctx, main_stream_id)
+			}
 			d.last_frame_format = f_main.format
 			d.has_video_frame = true
 			s.consec_main_only += 1
@@ -917,7 +1044,9 @@ display_handle_wire_to_surface :: proc(d: ^Display, w2s: egfx.Wire_To_Surface_1)
 				}
 				switch f_main.format {
 				case .NV12:
-					display_update_nv12(d, w2s.surface_id, f_main.width, f_main.height, f_main.y_plane, f_main.y_pitch, f_main.uv_plane, f_main.uv_pitch)
+					if !display_update_nv12_native(d, w2s.surface_id, f_main.width, f_main.height, f_main.native_pixbuf) {
+						display_update_nv12(d, w2s.surface_id, f_main.width, f_main.height, f_main.y_plane, f_main.y_pitch, f_main.uv_plane, f_main.uv_pitch)
+					}
 					return
 				case .YUV420P:
 					display_update_yuv420p(d, w2s.surface_id, f_main.width, f_main.height, f_main.y_plane, f_main.y_pitch, f_main.u_plane, f_main.u_pitch, f_main.v_plane, f_main.v_pitch)
@@ -957,6 +1086,9 @@ display_handle_wire_to_surface :: proc(d: ^Display, w2s: egfx.Wire_To_Surface_1)
 			// still decode aux to keep its H.264 DPB in sync (preventing -12909 on later aux P-frames),
 			// while keeping the fresh GPU NV12 frame on screen until the next main frame refreshes s.yuv444.
 			_, _ = d.video_decoder.vtable.decode_h264(d.video_decoder.ctx, aux_stream_id, avc444.aux_stream.h264_annexb)
+			if d.video_decoder.vtable.release_frame != nil {
+				d.video_decoder.vtable.release_frame(d.video_decoder.ctx, aux_stream_id)
+			}
 			return
 		}
 
@@ -977,6 +1109,9 @@ display_handle_wire_to_surface :: proc(d: ^Display, w2s: egfx.Wire_To_Surface_1)
 
 		if avc444.has_main {
 			if f_main, ok := d.video_decoder.vtable.decode_h264(d.video_decoder.ctx, main_stream_id, avc444.main_stream.h264_annexb); ok {
+				defer if d.video_decoder.vtable.release_frame != nil {
+					d.video_decoder.vtable.release_frame(d.video_decoder.ctx, main_stream_id)
+				}
 				d.last_frame_format = f_main.format
 				d.has_video_frame = true
 				if view, v_ok := decoded_frame_to_yuv420_view(f_main); v_ok {
@@ -996,6 +1131,9 @@ display_handle_wire_to_surface :: proc(d: ^Display, w2s: egfx.Wire_To_Surface_1)
 
 		if avc444.has_aux {
 			if f_aux, ok := d.video_decoder.vtable.decode_h264(d.video_decoder.ctx, aux_stream_id, avc444.aux_stream.h264_annexb); ok {
+				defer if d.video_decoder.vtable.release_frame != nil {
+					d.video_decoder.vtable.release_frame(d.video_decoder.ctx, aux_stream_id)
+				}
 				if view, v_ok := decoded_frame_to_yuv420_view(f_aux); v_ok {
 					regions := avc444.aux_stream.regions[:]
 					if len(regions) == 0 {
@@ -1242,9 +1380,64 @@ display_release_all_keys :: proc(d: ^Display, allocator := context.temp_allocato
 	return pkts
 }
 
+Raw_Event :: sdl.Event
+
+@(private)
+g_ui_wake_event_type: u32 = 0
+@(private)
+g_ui_wake_pending: bool = false
+
+@(private)
+ui_wake_register_event :: proc() {
+	if intrinsics.atomic_load(&g_ui_wake_event_type) != 0 {
+		return
+	}
+	ev_type := sdl.RegisterEvents(1)
+	if ev_type != 0 && ev_type != max(u32) {
+		intrinsics.atomic_store(&g_ui_wake_event_type, ev_type)
+		intrinsics.atomic_store(&g_ui_wake_pending, false)
+	}
+}
+
+@(private)
+ui_wake_reset_event :: proc() {
+	intrinsics.atomic_store(&g_ui_wake_event_type, 0)
+	intrinsics.atomic_store(&g_ui_wake_pending, false)
+}
+
+// Thread-safe coalesced wakeup for the main SDL event loop (safe from worker threads & C callbacks).
+wake_ui_loop :: proc "c" () {
+	ev_type := intrinsics.atomic_load(&g_ui_wake_event_type)
+	if ev_type == 0 {
+		return
+	}
+	if !intrinsics.atomic_exchange(&g_ui_wake_pending, true) {
+		ev: sdl.Event
+		ev.type = sdl.EventType(ev_type)
+		_ = sdl.PushEvent(&ev)
+	}
+}
+
+clear_ui_wake_pending :: proc() {
+	intrinsics.atomic_store(&g_ui_wake_pending, false)
+}
+
+is_ui_wake_event :: proc(ev: ^sdl.Event) -> bool {
+	if ev == nil {
+		return false
+	}
+	ev_type := intrinsics.atomic_load(&g_ui_wake_event_type)
+	return ev_type != 0 && u32(ev.type) == ev_type
+}
+
 poll_raw_event :: proc() -> (ev: sdl.Event, ok: bool) {
 	// Assign ok first: in `return ev, f(&ev)` the compiler copies ev before the call.
 	ok = sdl.PollEvent(&ev)
+	return
+}
+
+wait_raw_event :: proc(timeout_ms: i32) -> (ev: sdl.Event, ok: bool) {
+	ok = sdl.WaitEventTimeout(&ev, timeout_ms)
 	return
 }
 

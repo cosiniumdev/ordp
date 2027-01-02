@@ -84,6 +84,8 @@ Window_Host :: struct {
 	diag_tex_w:     int,
 	diag_tex_h:     int,
 	diag_dirty:     bool,
+	diag_last_hash: u64,
+	diag_has_hash:  bool,
 	tab_bar_h:      int,
 	tab_bar_tex:    ^sdl.Texture,
 	tab_bar_pix:    []u8,
@@ -126,11 +128,13 @@ sdl_video_ensure_init :: proc(sw_render: bool) -> bool {
 		return false
 	}
 	_ = sdl.SetHint(sdl.HINT_MOUSE_DPI_SCALE_CURSORS, "1")
+	ui_wake_register_event()
 	app_menu_install()
 	return true
 }
 
 sdl_video_shutdown :: proc() {
+	ui_wake_reset_event()
 	if sdl.WasInit({.VIDEO}) != {} {
 		sdl.Quit()
 	}
@@ -177,6 +181,11 @@ window_host_create :: proc(
 		fmt.eprintf("[display] SDL_CreateRenderer failed: %s\n", sdl.GetError())
 		sdl.DestroyWindow(win)
 		return w, false
+	}
+	when ODIN_OS == .Darwin {
+		if !sw_render {
+			metal_configure_layer(sdl.GetRenderMetalLayer(ren))
+		}
 	}
 	rname_c := sdl.GetRendererName(ren)
 	rname_str := strings.clone(string(rname_c) if rname_c != nil else "unknown", allocator)
@@ -348,11 +357,30 @@ query_primary_display_density :: proc() -> f32 {
 	return 1.0
 }
 
+// Compute the physical pixel dimensions of the RDP viewport inside this host window
+// (native backing pixels minus physical tab bar height) so Display can scale oversized
+// remote surfaces (e.g. 4K HiDPI server in a smaller client window) without losing local DPI sharpness.
+window_host_viewport_pixels :: proc(w: ^Window_Host) -> (vp_w, vp_h: int) {
+	if w == nil || w.renderer == nil {
+		return 0, 0
+	}
+	ow, oh: c.int
+	_ = sdl.GetCurrentRenderOutputSize(w.renderer, &ow, &oh)
+	out_w := int(ow) if ow > 0 else max(w.win_w, 1)
+	out_h := int(oh) if oh > 0 else max(w.win_h, 1)
+	scale_y := f32(out_h) / f32(max(w.win_h, 1))
+	bar_px := int(math.round(f32(w.tab_bar_h) * scale_y))
+	return max(out_w, 1), max(out_h - bar_px, 1)
+}
+
 window_host_on_resize :: proc(w: ^Window_Host, new_w, new_h: int) {
 	if new_w > 0 && new_h > 0 {
 		w.win_w = new_w
 		w.win_h = new_h
 		w.tab_bar_dirty = true
+		if w.diag_visible {
+			w.diag_dirty = true
+		}
 	}
 }
 
@@ -367,7 +395,12 @@ window_host_refresh_metrics :: proc(w: ^Window_Host, d: ^Display) {
 		w.win_h = int(wh)
 	}
 	w.tab_bar_dirty = true
+	if w.diag_visible {
+		w.diag_dirty = true
+	}
 	if d != nil {
+		vp_w, vp_h := window_host_viewport_pixels(w)
+		display_set_viewport_pixels(d, vp_w, vp_h)
 		d.dirty = true
 	}
 }
@@ -456,6 +489,7 @@ window_host_toggle_diag :: proc(w: ^Window_Host, d: ^Display) -> bool {
 		w.diag_tex_h = 0
 	}
 	w.diag_dirty = true
+	w.diag_has_hash = false
 	w.tab_bar_dirty = true
 	if d != nil {
 		d.dirty = true
@@ -741,6 +775,33 @@ window_host_hit_test_tab_bar :: proc(w: ^Window_Host, mx, my, tab_count: int, d:
 	return Tab_Bar_Hit{kind = .None}
 }
 
+// Upload a full ARGB8888/BGRA32 UI canvas into a streaming texture using LockTexture
+// (linear staging buffer + GPU copy) to avoid Metal's per-call AGX staging texture allocation
+// and CPU compression inside SDL_UpdateTexture -> replaceRegion.
+@(private)
+upload_streaming_rgba :: proc(tex: ^sdl.Texture, pixels: []u8, px_w, px_h: int) {
+	if tex == nil || len(pixels) < px_w * px_h * 4 || px_w <= 0 || px_h <= 0 {
+		return
+	}
+	src_stride := px_w * 4
+	dst_ptr: rawptr
+	dst_pitch_c: c.int
+	if sdl.LockTexture(tex, nil, &dst_ptr, &dst_pitch_c) && dst_ptr != nil && int(dst_pitch_c) >= src_stride {
+		dst_pitch := int(dst_pitch_c)
+		dst_bytes := ([^]u8)(dst_ptr)
+		if dst_pitch == src_stride {
+			mem.copy(dst_bytes, raw_data(pixels), px_h * src_stride)
+		} else {
+			for row in 0 ..< px_h {
+				mem.copy(&dst_bytes[row * dst_pitch], &pixels[row * src_stride], src_stride)
+			}
+		}
+		sdl.UnlockTexture(tex)
+		return
+	}
+	_ = sdl.UpdateTexture(tex, nil, raw_data(pixels), c.int(src_stride))
+}
+
 @(private)
 window_host_update_tab_bar :: proc(w: ^Window_Host, tabs: []Tab_Info, active_idx: int, px_w, px_h: int, ui_scale: f32) {
 	bar_h := window_host_bar_visible_h(w)
@@ -971,7 +1032,7 @@ window_host_update_tab_bar :: proc(w: ^Window_Host, tabs: []Tab_Info, active_idx
 		canvas_draw_line_aa(&cv, lx0, cy + 4.0, lx1, cy + 4.0, 1.6, lr, lg, lb)
 	}
 
-	_ = sdl.UpdateTexture(w.tab_bar_tex, nil, raw_data(w.tab_bar_pix), c.int(px_w * 4))
+	upload_streaming_rgba(w.tab_bar_tex, w.tab_bar_pix, px_w, px_h)
 }
 
 @(private)
@@ -1055,7 +1116,7 @@ window_host_update_hamburger_menu :: proc(w: ^Window_Host, tabs: []Tab_Info, act
 		}
 	}
 
-	_ = sdl.UpdateTexture(w.menu_tex, nil, raw_data(w.menu_pix), c.int(px_w * 4))
+	upload_streaming_rgba(w.menu_tex, w.menu_pix, px_w, px_h)
 	return rx, ry, rw, rh, true
 }
 
@@ -1118,7 +1179,7 @@ window_host_update_banner :: proc(w: ^Window_Host, info: ^Reconnect_Banner_Info,
 	cw_txt := measure_text_px(w.font, 13, "Close")
 	_ = draw_text_aa(&cv, w.font, close_x + max((close_w - cw_txt) / 2, 4), btn_y + 7, 13, "Close", 224, 228, 238, close_x + close_w - 4)
 
-	_ = sdl.UpdateTexture(w.banner_tex, nil, raw_data(w.banner_pix), c.int(px_w * 4))
+	upload_streaming_rgba(w.banner_tex, w.banner_pix, px_w, px_h)
 }
 
 @(private)
@@ -1167,6 +1228,7 @@ window_host_sync_aspect_lock :: proc(w: ^Window_Host, rdp_w, rdp_h: int, lock: b
 }
 
 // Present the active tab's display surfaces plus the optional diagnostics HUD and tab bar / fullscreen hover bar.
+// Returns true if a frame was actually rendered and presented.
 window_host_present :: proc(
 	w: ^Window_Host,
 	active_disp: ^Display,
@@ -1174,7 +1236,7 @@ window_host_present :: proc(
 	active_idx: int,
 	diag: ^Diag_Snapshot = nil,
 	banner: ^Reconnect_Banner_Info = nil,
-) {
+) -> bool {
 	want_lock := active_idx >= 0 && active_idx < len(tabs) && tabs[active_idx].lock_resolution
 	lock_toggled := want_lock != w.lock_resolution
 	w.lock_resolution = want_lock
@@ -1193,7 +1255,7 @@ window_host_present :: proc(
 	disp_ready := active_disp != nil && active_disp.dirty && !active_disp.in_egfx_frame
 	need_draw := w.tab_bar_dirty || disp_ready || (w.diag_visible && w.diag_dirty) || (w.menu_open && w.menu_dirty) || (w.banner_visible && w.banner_dirty) || banner_toggled || lock_toggled
 	if !need_draw {
-		return
+		return false
 	}
 
 	out_w_c, out_h_c: c.int
@@ -1209,6 +1271,7 @@ window_host_present :: proc(
 		vp_y := math.round(f32(w.tab_bar_h) * scale_px_y)
 		vp_w := f32(max(out_w, 1))
 		vp_h := f32(max(f32(out_h) - vp_y, 1.0))
+		display_set_viewport_pixels(active_disp, int(vp_w), int(vp_h))
 		fit_x, fit_y, fit_w, fit_h := window_host_compute_fit_rect(0, vp_y, vp_w, vp_h, active_disp.width, active_disp.height, w.lock_resolution)
 		scale_x := fit_w / f32(max(active_disp.width, 1))
 		scale_y := fit_h / f32(max(active_disp.height, 1))
@@ -1240,12 +1303,7 @@ window_host_present :: proc(
 		}
 		if has_egfx_mapped {
 			// New surface has a live frame; release any previous resize-transition texture.
-			if active_disp.stale_texture != nil {
-				sdl.DestroyTexture(active_disp.stale_texture)
-				active_disp.stale_texture = nil
-				active_disp.stale_w = 0
-				active_disp.stale_h = 0
-			}
+			display_release_stale_texture(active_disp)
 		} else if active_disp.stale_texture != nil {
 			// Soft-stretch the previous frame across the resized viewport until the first new frame arrives.
 			src := sdl.FRect{x = 0, y = 0, w = f32(active_disp.stale_w), h = f32(active_disp.stale_h)}
@@ -1266,8 +1324,10 @@ window_host_present :: proc(
 	}
 
 	// Draw semi-transparent diagnostics overlay in top-right corner of the RDP viewport.
-	if w.diag_visible && diag != nil {
-		window_host_update_diag_hud(w, diag, scale_px_y)
+	if w.diag_visible {
+		if diag != nil {
+			window_host_update_diag_hud(w, diag, scale_px_y)
+		}
 		if w.diag_tex != nil {
 			margin_px := math.round(f32(DIAG_HUD_MARGIN) * scale_px_y)
 			top_px := math.round(f32(w.tab_bar_h) * scale_px_y) + margin_px
@@ -1324,6 +1384,7 @@ window_host_present :: proc(
 	}
 
 	_ = sdl.RenderPresent(w.renderer)
+	return true
 }
 
 // Convert window mouse coordinates into remote RDP desktop coordinates.
