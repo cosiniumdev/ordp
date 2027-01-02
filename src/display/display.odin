@@ -179,6 +179,7 @@ Display :: struct {
 	last_gfx_codec:    string, // Static label of most recent graphics update ("AVC444v2", "AVC444", "AVC420", "BGRA", etc.)
 	last_frame_format: Decoded_Pixel_Format,
 	has_video_frame:   bool,
+	rfx_prog:          egfx.RFX_Progressive_Decoder,
 	dirty:             bool,
 	in_egfx_frame:     bool, // True between EGFX CMD_STARTFRAME and CMD_ENDFRAME to prevent tearing/partial-tile presents
 	stale_texture:       ^sdl.Texture, // Previous mapped surface texture kept stretched during resize until first new frame arrives
@@ -278,6 +279,7 @@ display_create :: proc(renderer: ^sdl.Renderer, width, height: int, is_active :=
 		default_cursor = sdl.GetDefaultCursor(),
 		is_active      = is_active,
 		pressed_keys   = make(map[u16]bool, 16, allocator),
+		rfx_prog       = egfx.rfx_progressive_init(allocator),
 		dirty          = true,
 		allocator      = allocator,
 	}
@@ -329,6 +331,7 @@ display_destroy :: proc(d: ^Display) {
 		}
 	}
 	delete(d.surfaces)
+	egfx.rfx_progressive_destroy(&d.rfx_prog)
 	if d.video_decoder.vtable != nil && d.video_decoder.vtable.destroy != nil {
 		d.video_decoder.vtable.destroy(d.video_decoder.ctx)
 	}
@@ -353,6 +356,7 @@ display_reset_graphics :: proc(d: ^Display, width, height: int) {
 	d.width = max(width, 200)
 	d.height = max(height, 200)
 	d.in_egfx_frame = false
+	egfx.rfx_progressive_reset(&d.rfx_prog)
 	d.dirty = true
 }
 
@@ -648,8 +652,9 @@ display_delete_surface :: proc(d: ^Display, surface_id: u16) {
 		}
 		delete_key(&d.surfaces, surface_id)
 	}
-	// Release any per-surface H.264 decoder sessions (main + aux) so VideoToolbox CVPixelBuffer
-	// IOSurface pools don't leak across window resizes.
+	// Release any per-surface RemoteFX Progressive encoding contexts and H.264 decoder sessions
+	// (main + aux) so tile caches and VideoToolbox CVPixelBuffer IOSurface pools don't leak across resizes.
+	egfx.rfx_progressive_delete_surface(&d.rfx_prog, surface_id)
 	if d.video_decoder.vtable != nil && d.video_decoder.vtable.destroy_stream != nil {
 		d.video_decoder.vtable.destroy_stream(d.video_decoder.ctx, (u32(surface_id) << 1) | 0)
 		d.video_decoder.vtable.destroy_stream(d.video_decoder.ctx, (u32(surface_id) << 1) | 1)
@@ -1176,6 +1181,44 @@ display_handle_wire_to_surface :: proc(d: ^Display, w2s: egfx.Wire_To_Surface_1)
 	}
 }
 
+// Dispatch an EGFX WireToSurface2 command (MS-RDPEGFX 2.2.2.2 — RemoteFX Progressive).
+display_handle_wire_to_surface_2 :: proc(d: ^Display, w2s: egfx.Wire_To_Surface_2) {
+	if w2s.codec_id != egfx.CODEC_CAPROGRESSIVE {
+		return
+	}
+	d.last_gfx_codec = "EGFX RFX Progressive"
+	s, ok := &d.surfaces[w2s.surface_id]
+	if !ok {
+		return
+	}
+	s.consec_main_only = 0
+	if surface_ensure_bgra(d, s) {
+		surface_mark_dirty(s, 0, 0, s.width, s.height)
+	}
+	if s.pixels == nil {
+		return
+	}
+	dirty_rect, has_dirty, dec_ok := egfx.rfx_progressive_decode(
+		&d.rfx_prog,
+		w2s.surface_id,
+		w2s.codec_context_id,
+		w2s.bitmap_data,
+		s.pixels,
+		s.width,
+		s.height,
+		s.width * 4,
+	)
+	if dec_ok && has_dirty {
+		surface_mark_dirty(s, int(dirty_rect.left), int(dirty_rect.top), int(dirty_rect.right), int(dirty_rect.bottom))
+		d.dirty = true
+	}
+}
+
+// Free state for an EGFX encoding context (MS-RDPEGFX 2.2.2.3).
+display_delete_encoding_context :: proc(d: ^Display, dec: egfx.Delete_Encoding_Context) {
+	egfx.rfx_progressive_delete_context(&d.rfx_prog, dec.surface_id, dec.codec_context_id)
+}
+
 // Mark display dirty (actual presentation is performed per-window via window_host_present).
 display_present :: proc(d: ^Display) {
 	d.dirty = true
@@ -1444,7 +1487,8 @@ wait_raw_event :: proc(timeout_ms: i32) -> (ev: sdl.Event, ok: bool) {
 event_window_id :: proc(ev: ^sdl.Event) -> sdl.WindowID {
 	#partial switch ev.type {
 	case .WINDOW_CLOSE_REQUESTED, .WINDOW_RESIZED, .WINDOW_PIXEL_SIZE_CHANGED,
-	     .WINDOW_DISPLAY_SCALE_CHANGED, .WINDOW_FOCUS_GAINED, .WINDOW_FOCUS_LOST, .WINDOW_EXPOSED:
+	     .WINDOW_DISPLAY_SCALE_CHANGED, .WINDOW_FOCUS_GAINED, .WINDOW_FOCUS_LOST,
+	     .WINDOW_EXPOSED, .WINDOW_MOUSE_ENTER, .WINDOW_MOUSE_LEAVE:
 		return ev.window.windowID
 	case .KEY_DOWN, .KEY_UP:
 		return ev.key.windowID

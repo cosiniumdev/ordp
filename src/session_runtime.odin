@@ -714,6 +714,25 @@ session_apply_egfx_on_ui :: proc(s: ^Session, decompressed: []u8) {
 				display.display_handle_wire_to_surface(&s.disp, w2s)
 			}
 
+		case egfx.CMD_WIRETOSURFACE_2:
+			if w2s, e := egfx.decode_wire_to_surface_2(hdr.payload); e == .None {
+				if s.verbose && s.ui_frames_applied < 20 {
+					fmt.printf("[egfx] wire_to_surface2 id=%d codec=0x%04x ctx=%d fmt=0x%02x len=%d\n",
+						w2s.surface_id, w2s.codec_id, w2s.codec_context_id, w2s.pixel_format, len(w2s.bitmap_data))
+				}
+				display.display_handle_wire_to_surface_2(&s.disp, w2s)
+			} else if s.verbose {
+				fmt.eprintf("[egfx] decode_wire_to_surface_2 failed: %v (payload=%dB)\n", e, len(hdr.payload))
+			}
+
+		case egfx.CMD_DELETEENCODINGCONTEXT:
+			if dec, e := egfx.decode_delete_encoding_context(hdr.payload); e == .None {
+				if s.verbose {
+					fmt.printf("[egfx] delete_encoding_context surface=%d ctx=%d\n", dec.surface_id, dec.codec_context_id)
+				}
+				display.display_delete_encoding_context(&s.disp, dec)
+			}
+
 		case egfx.CMD_STARTFRAME:
 			s.disp.in_egfx_frame = true
 
@@ -1074,8 +1093,13 @@ session_worker_handle_egfx :: proc(s: ^Session, raw_dvc: []u8) {
 			has_ui_cmds = true
 		case egfx.CMD_CREATESURFACE, egfx.CMD_DELETESURFACE, egfx.CMD_MAPSURFACETOOUTPUT,
 		     egfx.CMD_MAPSURFACETOSCALEDOUTPUT, egfx.CMD_SOLIDFILL, egfx.CMD_SURFACETOSURFACE,
-		     egfx.CMD_WIRETOSURFACE_1, egfx.CMD_STARTFRAME:
+		     egfx.CMD_WIRETOSURFACE_1, egfx.CMD_WIRETOSURFACE_2, egfx.CMD_DELETEENCODINGCONTEXT,
+		     egfx.CMD_STARTFRAME:
 			has_ui_cmds = true
+		case:
+			if s.verbose {
+				fmt.printf("[egfx] unhandled cmd=0x%04x len=%d\n", hdr.cmd_id, hdr.length)
+			}
 		}
 	}
 	if has_ui_cmds && len(decompressed) > 0 {
@@ -1130,6 +1154,9 @@ session_worker_pump_network :: proc(s: ^Session, read_socket: bool) -> (alive: b
 			if ind.channel_id == s.drdynvc_chan_id && s.drdynvc_chan_id != 0 {
 				ev, dvc_err := dvc.manager_process_svc(&s.dvc_mgr, ind.user_data)
 				if dvc_err != .None {
+					if s.verbose {
+						fmt.eprintf("[dvc] manager_process_svc error: %v (%dB)\n", dvc_err, len(ind.user_data))
+					}
 					continue
 				}
 				switch ev.kind {
@@ -1389,17 +1416,34 @@ session_worker_enter_reconnect :: proc(s: ^Session) {
 	audio.player_close_stream(&s.audio_player)
 	session_push_ui_event(s, Session_UI_Event{kind = .Clear_Keys})
 
+	// If the session only stayed connected briefly (e.g. server dropped immediately after DemandActive),
+	// preserve the retry counter and exponential backoff instead of resetting to a tight 2s loop.
+	was_healthy := s.finalized && time.tick_since(s.connected_since) >= 10 * time.Second
 	s.connected = false
 	s.finalized = false
 	s.reconnecting = true
 	s.reconnect_now = false
 	s.reconnect_in_flight = false
-	s.reconnect_attempt = 0
+	if was_healthy {
+		s.reconnect_attempt = 0
+	}
 	if len(s.disconnect_reason) == 0 {
 		s.disconnect_reason = strings.clone("Connection lost")
 		s.reconnect_auto = true
 	}
-	s.reconnect_next_at = time.tick_add(time.tick_now(), 2 * time.Second)
+	if s.reconnect_attempt >= ARC_MAX_AUTO_RETRIES {
+		s.reconnect_auto = false
+	} else {
+		backoffs := [5]time.Duration{
+			2 * time.Second,
+			4 * time.Second,
+			8 * time.Second,
+			15 * time.Second,
+			30 * time.Second,
+		}
+		delay := backoffs[min(s.reconnect_attempt, len(backoffs) - 1)]
+		s.reconnect_next_at = time.tick_add(time.tick_now(), delay)
+	}
 	session_publish_snapshot(s)
 	fmt.printf("[arc] (%s) %s (auto_retry=%v, has_cookie=%v)\n",
 		s.label, s.disconnect_reason, s.reconnect_auto, s.arc_cookie.valid)
@@ -1423,17 +1467,17 @@ session_worker_attempt_reconnect :: proc(s: ^Session) {
 	session_publish_snapshot(s)
 
 	pw_str := string(s.session_pw)
-	fresh, ok, auth_failed, err_msg := session_connect(
-		nil, s.profile, pw_str, s.verbose, 1.0,
+	fresh, ok, auth_failed, err_msg, _ := session_connect(
+		s.profile, pw_str, s.verbose, 1.0,
 		arc_cs_pkt, s.cur_disp_w, s.cur_disp_h, s.desktop_scale,
-		allow_cert_prompt = false,
+		existing_pin = s.profile.cert_sha256,
 		cancel_flag = &s.stop_flag,
 	)
 	if !ok && auth_failed && use_arc && !sync.atomic_load(&s.stop_flag) {
-		fresh, ok, auth_failed, err_msg = session_connect(
-			nil, s.profile, pw_str, s.verbose, 1.0,
+		fresh, ok, auth_failed, err_msg, _ = session_connect(
+			s.profile, pw_str, s.verbose, 1.0,
 			nil, s.cur_disp_w, s.cur_disp_h, s.desktop_scale,
-			allow_cert_prompt = false,
+			existing_pin = s.profile.cert_sha256,
 			cancel_flag = &s.stop_flag,
 		)
 	}
@@ -1506,9 +1550,10 @@ session_worker_attempt_reconnect :: proc(s: ^Session) {
 		s.pending_resize = false
 		s.graceful_close = false
 		s.connected = true
+		s.connected_since = time.tick_now()
 		s.reconnecting = false
 		s.reconnect_now = false
-		s.reconnect_attempt = 0
+		s.reconnect_attempt += 1
 		if len(s.disconnect_reason) > 0 {
 			delete(s.disconnect_reason)
 			s.disconnect_reason = ""

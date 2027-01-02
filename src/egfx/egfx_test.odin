@@ -296,3 +296,384 @@ test_zgfx_compress_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, err3, ZGFX_Error.None)
 	testing.expect(t, slice.equal(decomp[:], rnd))
 }
+
+// ============================================================================
+// RemoteFX Progressive Decoder Tests (CMD_WIRETOSURFACE_2 / CODEC_CAPROGRESSIVE)
+// ============================================================================
+
+@(private = "file")
+Test_Bit_Writer :: struct {
+	buf:     [dynamic]u8,
+	cur:     u8,
+	bit_cnt: int,
+}
+
+@(private = "file")
+tbw_put :: proc(bw: ^Test_Bit_Writer, val: u32, nbits: int) {
+	for i := nbits - 1; i >= 0; i -= 1 {
+		bw.cur = (bw.cur << 1) | u8((val >> uint(i)) & 1)
+		bw.bit_cnt += 1
+		if bw.bit_cnt == 8 {
+			append(&bw.buf, bw.cur)
+			bw.cur = 0
+			bw.bit_cnt = 0
+		}
+	}
+}
+
+@(private = "file")
+tbw_finish :: proc(bw: ^Test_Bit_Writer, pad_nonempty := true) -> []u8 {
+	if bw.bit_cnt > 0 {
+		bw.cur <<= uint(8 - bw.bit_cnt)
+		append(&bw.buf, bw.cur)
+		bw.cur = 0
+		bw.bit_cnt = 0
+	}
+	if pad_nonempty && len(bw.buf) == 0 {
+		append(&bw.buf, 0)
+	}
+	return bw.buf[:]
+}
+
+@(private = "file")
+test_rlgr1_encode :: proc(coeffs: []i16, allocator := context.temp_allocator) -> []u8 {
+	bw := Test_Bit_Writer{buf = make([dynamic]u8, 0, 256, allocator)}
+	k, kp, kr, krp := 1, 8, 1, 8
+	upd :: proc(p: ^int, d: int) -> int {
+		p^ = clamp(p^ + d, 0, 80)
+		return p^ >> 3
+	}
+	put_gr :: proc(bw: ^Test_Bit_Writer, val: u32, krp, kr: ^int) {
+		vk := val >> uint(kr^)
+		for _ in 0 ..< vk { tbw_put(bw, 1, 1) }
+		tbw_put(bw, 0, 1)
+		tbw_put(bw, val & ((u32(1) << uint(kr^)) - 1), kr^)
+		if vk == 0 { kr^ = upd(krp, -2) } else if vk > 1 { kr^ = upd(krp, int(vk)) }
+	}
+	i, n := 0, len(coeffs)
+	for i < n {
+		if k > 0 {
+			z := 0
+			for i + z < n && coeffs[i + z] == 0 { z += 1 }
+			if i + z == n { break }
+			i += z
+			for z >= (1 << uint(k)) {
+				tbw_put(&bw, 0, 1)
+				z -= 1 << uint(k)
+				k = upd(&kp, 4)
+			}
+			tbw_put(&bw, 1, 1)
+			tbw_put(&bw, u32(z), k)
+			v := coeffs[i]
+			i += 1
+			tbw_put(&bw, u32(1) if v < 0 else u32(0), 1)
+			put_gr(&bw, u32(-i32(v) if v < 0 else i32(v)) - 1, &krp, &kr)
+			k = upd(&kp, -6)
+		} else {
+			v := coeffs[i]
+			i += 1
+			if v == 0 {
+				put_gr(&bw, 0, &krp, &kr)
+				k = upd(&kp, 3)
+			} else {
+				put_gr(&bw, u32(2 * i32(v)) if v > 0 else u32(2 * (-i32(v)) - 1), &krp, &kr)
+				k = upd(&kp, -3)
+			}
+		}
+	}
+	return tbw_finish(&bw, true)
+}
+
+@(private = "file")
+test_pack_quant :: proc(q: RFX_Component_Quant) -> [5]u8 {
+	return [5]u8{
+		(q[9] & 0x0F) | ((q[6] & 0x0F) << 4),
+		(q[7] & 0x0F) | ((q[8] & 0x0F) << 4),
+		(q[3] & 0x0F) | ((q[4] & 0x0F) << 4),
+		(q[5] & 0x0F) | ((q[0] & 0x0F) << 4),
+		(q[1] & 0x0F) | ((q[2] & 0x0F) << 4),
+	}
+}
+
+@(private = "file")
+test_build_rfx_frame :: proc(
+	include_sync: bool,
+	frame_idx: u32,
+	reg_flags: u8,
+	rects: [][4]u16,
+	quants: []RFX_Component_Quant,
+	pquants: []RFX_Progressive_Quant,
+	tiles: [][]u8,
+	allocator := context.temp_allocator,
+) -> []u8 {
+	tile_bytes := 0
+	for tl in tiles { tile_bytes += len(tl) }
+	b := wire.write_buf_init(64 + tile_bytes, allocator)
+	if include_sync {
+		wire.write_u16_le(&b, RFX_WBT_SYNC); wire.write_u32_le(&b, 12)
+		wire.write_u32_le(&b, RFX_PROGRESSIVE_SYNC_MAGIC); wire.write_u16_le(&b, RFX_PROGRESSIVE_SYNC_VERSION)
+		wire.write_u16_le(&b, RFX_WBT_CONTEXT); wire.write_u32_le(&b, 10)
+		wire.write_u8(&b, 0); wire.write_u16_le(&b, 64); wire.write_u8(&b, RFX_SUBBAND_DIFFING)
+	}
+	wire.write_u16_le(&b, RFX_WBT_FRAME_BEGIN); wire.write_u32_le(&b, 12)
+	wire.write_u32_le(&b, frame_idx); wire.write_u16_le(&b, 1)
+
+	reg_len := 6 + 12 + len(rects) * 8 + len(quants) * 5 + len(pquants) * 16 + tile_bytes
+	wire.write_u16_le(&b, RFX_WBT_REGION); wire.write_u32_le(&b, u32(reg_len))
+	wire.write_u8(&b, 64)
+	wire.write_u16_le(&b, u16(len(rects)))
+	wire.write_u8(&b, u8(len(quants)))
+	wire.write_u8(&b, u8(len(pquants)))
+	wire.write_u8(&b, reg_flags)
+	wire.write_u16_le(&b, u16(len(tiles)))
+	wire.write_u32_le(&b, u32(tile_bytes))
+	for r in rects {
+		wire.write_u16_le(&b, r[0]); wire.write_u16_le(&b, r[1])
+		wire.write_u16_le(&b, r[2]); wire.write_u16_le(&b, r[3])
+	}
+	for q in quants {
+		pq := test_pack_quant(q)
+		wire.write_bytes(&b, pq[:])
+	}
+	for p in pquants {
+		wire.write_u8(&b, p.quality)
+		py := test_pack_quant(p.y); pcb := test_pack_quant(p.cb); pcr := test_pack_quant(p.cr)
+		wire.write_bytes(&b, py[:]); wire.write_bytes(&b, pcb[:]); wire.write_bytes(&b, pcr[:])
+	}
+	for tl in tiles { wire.write_bytes(&b, tl) }
+	wire.write_u16_le(&b, RFX_WBT_FRAME_END); wire.write_u32_le(&b, 6)
+	return b.data[:]
+}
+
+@(test)
+test_wire_to_surface_2_and_delete_encoding_context :: proc(t: ^testing.T) {
+	// Encode WireToSurface2 PDU payload
+	b := wire.write_buf_init(32)
+	defer wire.write_buf_destroy(&b)
+	wire.write_u16_le(&b, 7)                  // surfaceId
+	wire.write_u16_le(&b, CODEC_CAPROGRESSIVE)// codecId
+	wire.write_u32_le(&b, 42)                 // codecContextId
+	wire.write_u8(&b, PIXEL_FORMAT_XRGB_8888) // pixelFormat
+	payload_bytes := []u8{0xC0, 0xCC, 0x0C, 0x00, 0x00, 0x00}
+	wire.write_u32_le(&b, u32(len(payload_bytes)))
+	wire.write_bytes(&b, payload_bytes)
+
+	w2s, err := decode_wire_to_surface_2(wire.write_buf_bytes(&b))
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, w2s.surface_id, u16(7))
+	testing.expect_value(t, w2s.codec_id, CODEC_CAPROGRESSIVE)
+	testing.expect_value(t, w2s.codec_context_id, u32(42))
+	testing.expect_value(t, w2s.pixel_format, PIXEL_FORMAT_XRGB_8888)
+	testing.expect(t, slice.equal(w2s.bitmap_data, payload_bytes))
+
+	// Truncated WireToSurface2 must fail cleanly
+	_, err_trunc := decode_wire_to_surface_2(wire.write_buf_bytes(&b)[:len(b.data) - 1])
+	testing.expect_value(t, err_trunc, Error.Wire_Error)
+
+	// DeleteEncodingContext PDU payload
+	d := wire.write_buf_init(8)
+	defer wire.write_buf_destroy(&d)
+	wire.write_u16_le(&d, 7)
+	wire.write_u32_le(&d, 42)
+	dec, derr := decode_delete_encoding_context(wire.write_buf_bytes(&d))
+	testing.expect_value(t, derr, Error.None)
+	testing.expect_value(t, dec.surface_id, u16(7))
+	testing.expect_value(t, dec.codec_context_id, u32(42))
+}
+
+@(test)
+test_rfx_progressive_quant_and_rlgr1 :: proc(t: ^testing.T) {
+	// Verify nibble unpacking (LL3=6, HL3=7, LH3=8, HH3=9, HL2=10, LH2=11, HH2=12, HL1=13, LH1=14, HH1=15)
+	wire_q := [5]u8{0x76, 0x98, 0xBA, 0xDC, 0xFE}
+	q, ok := rfx_unpack_component_quant(wire_q[:])
+	testing.expect(t, ok)
+	// Subband buffer order: [HL1, LH1, HH1, HL2, LH2, HH2, HL3, LH3, HH3, LL3]
+	testing.expect_value(t, q, RFX_Component_Quant{13, 14, 15, 10, 11, 12, 7, 8, 9, 6})
+
+	// RLGR1 roundtrip exercising RL runs, GR mode (k=0), negative/positive values, and large unary vk (> 32)
+	src: [4096]i16
+	src[0] = 20
+	src[1] = -20
+	src[2] = 15
+	src[3] = -15
+	src[4] = 0
+	src[5] = 0
+	src[6] = 120   // Large value -> exercises vk > 32 when kr is small!
+	src[7] = -115
+	src[2048] = -7
+	src[4015] = 45
+	src[4095] = -33
+
+	encoded := test_rlgr1_encode(src[:])
+	decoded: [4096]i16
+	rfx_rlgr1_decode(encoded, decoded[:])
+	testing.expect(t, slice.equal(decoded[:], src[:]))
+}
+
+@(test)
+test_rfx_progressive_simple_dwt_and_color :: proc(t: ^testing.T) {
+	dec := rfx_progressive_init()
+	defer rfx_progressive_destroy(&dec)
+
+	q6 := RFX_Component_Quant{6, 6, 6, 6, 6, 6, 6, 6, 6, 6}
+	zeros: [4096]i16
+	zd := test_rlgr1_encode(zeros[:])
+
+	make_simple_tile :: proc(yd, cbd, crd: []u8) -> []u8 {
+		b := wire.write_buf_init(32 + len(yd) + len(cbd) + len(crd), context.temp_allocator)
+		wire.write_u16_le(&b, RFX_WBT_TILE_SIMPLE)
+		wire.write_u32_le(&b, u32(22 + len(yd) + len(cbd) + len(crd)))
+		wire.write_u8(&b, 0); wire.write_u8(&b, 0); wire.write_u8(&b, 0)
+		wire.write_u16_le(&b, 0); wire.write_u16_le(&b, 0); wire.write_u8(&b, 0)
+		wire.write_u16_le(&b, u16(len(yd))); wire.write_u16_le(&b, u16(len(cbd)))
+		wire.write_u16_le(&b, u16(len(crd))); wire.write_u16_le(&b, 0)
+		wire.write_bytes(&b, yd); wire.write_bytes(&b, cbd); wire.write_bytes(&b, crd)
+		return b.data[:]
+	}
+
+	out := make([]u8, 64 * 64 * 4)
+	defer delete(out)
+
+	// 1. Standard DWT right-boundary HL1[31] = +16 -> row0 x=61..63 deltas = (-4, -8, +24)
+	{
+		yc: [4096]i16
+		yc[31] = 16
+		tl := make_simple_tile(test_rlgr1_encode(yc[:]), zd, zd)
+		msg := test_build_rfx_frame(true, 0, 0, [][4]u16{{0, 0, 64, 64}}, []RFX_Component_Quant{q6}, nil, [][]u8{tl})
+		dr, has_d, ok := rfx_progressive_decode(&dec, 0, 1, msg, out, 64, 64, 64 * 4)
+		testing.expect(t, ok && has_d)
+		testing.expect_value(t, dr, Rect16{0, 0, 64, 64})
+		testing.expect_value(t, int(out[61 * 4]) - 128, -4)
+		testing.expect_value(t, int(out[62 * 4]) - 128, -8)
+		testing.expect_value(t, int(out[63 * 4]) - 128, 24)
+	}
+
+	// 2. Reduce-Extrapolate DWT right-boundary HL1[30] = +16 -> row0 x=59..63 deltas = (-4, -8, +24, -8, -4)
+	{
+		yc: [4096]i16
+		yc[30] = 16
+		tl := make_simple_tile(test_rlgr1_encode(yc[:]), zd, zd)
+		msg := test_build_rfx_frame(true, 0, RFX_DWT_REDUCE_EXTRAPOLATE, [][4]u16{{0, 0, 64, 64}}, []RFX_Component_Quant{q6}, nil, [][]u8{tl})
+		_, _, ok := rfx_progressive_decode(&dec, 0, 2, msg, out, 64, 64, 64 * 4)
+		testing.expect(t, ok)
+		testing.expect_value(t, int(out[59 * 4]) - 128, -4)
+		testing.expect_value(t, int(out[60 * 4]) - 128, -8)
+		testing.expect_value(t, int(out[61 * 4]) - 128, 24)
+		testing.expect_value(t, int(out[62 * 4]) - 128, -8)
+		testing.expect_value(t, int(out[63 * 4]) - 128, -4)
+	}
+
+	// 3. YCbCr -> BGRA32 ICT exact check: Cb LL3=+40 -> (B=198, G=114, R=128); Cr LL3=+40 -> (B=128, G=99, R=184)
+	{
+		cbc: [4096]i16
+		cbc[4015] = 40 // EXT LL3[0]=40 -> DPCM makes all LL3=+40
+		tl := make_simple_tile(zd, test_rlgr1_encode(cbc[:]), zd)
+		msg := test_build_rfx_frame(true, 0, RFX_DWT_REDUCE_EXTRAPOLATE, [][4]u16{{0, 0, 64, 64}}, []RFX_Component_Quant{q6}, nil, [][]u8{tl})
+		_, _, ok := rfx_progressive_decode(&dec, 0, 3, msg, out, 64, 64, 64 * 4)
+		testing.expect(t, ok)
+		testing.expect_value(t, out[0], u8(198))
+		testing.expect_value(t, out[1], u8(114))
+		testing.expect_value(t, out[2], u8(128))
+		testing.expect_value(t, out[3], u8(255))
+	}
+	{
+		crc: [4096]i16
+		crc[4015] = 40
+		tl := make_simple_tile(zd, zd, test_rlgr1_encode(crc[:]))
+		msg := test_build_rfx_frame(true, 0, RFX_DWT_REDUCE_EXTRAPOLATE, [][4]u16{{0, 0, 64, 64}}, []RFX_Component_Quant{q6}, nil, [][]u8{tl})
+		_, _, ok := rfx_progressive_decode(&dec, 0, 4, msg, out, 64, 64, 64 * 4)
+		testing.expect(t, ok)
+		testing.expect_value(t, out[0], u8(128))
+		testing.expect_value(t, out[1], u8(99))
+		testing.expect_value(t, out[2], u8(184))
+		testing.expect_value(t, out[3], u8(255))
+	}
+}
+
+@(test)
+test_rfx_progressive_upgrade_diff_clip_and_cleanup :: proc(t: ^testing.T) {
+	dec := rfx_progressive_init()
+	defer rfx_progressive_destroy(&dec)
+
+	q6 := RFX_Component_Quant{6, 6, 6, 6, 6, 6, 6, 6, 6, 6}
+	pq2 := RFX_Progressive_Quant{quality = 50, y = {2,2,2,2,2,2,2,2,2,2}, cb = {2,2,2,2,2,2,2,2,2,2}, cr = {2,2,2,2,2,2,2,2,2,2}}
+	pq1 := RFX_Progressive_Quant{quality = 75, y = {1,1,1,1,1,1,1,1,1,1}, cb = {1,1,1,1,1,1,1,1,1,1}, cr = {1,1,1,1,1,1,1,1,1,1}}
+	zeros: [4096]i16
+	zd := test_rlgr1_encode(zeros[:])
+
+	out := make([]u8, 128 * 64 * 4)
+	defer delete(out)
+	for i in 0 ..< len(out) { out[i] = 0x5A }
+
+	// Pass 1: TILE_FIRST at (xIdx=0, yIdx=0), pq=2, LL3=+10 -> +40, clipped to rect (8, 8, 40, 40)
+	yc1: [4096]i16
+	yc1[4015] = 10
+	yd1 := test_rlgr1_encode(yc1[:])
+	t1_buf := wire.write_buf_init(64 + len(yd1), context.temp_allocator)
+	wire.write_u16_le(&t1_buf, RFX_WBT_TILE_FIRST); wire.write_u32_le(&t1_buf, u32(23 + len(yd1) + len(zd) + len(zd)))
+	wire.write_u8(&t1_buf, 0); wire.write_u8(&t1_buf, 0); wire.write_u8(&t1_buf, 0)
+	wire.write_u16_le(&t1_buf, 0); wire.write_u16_le(&t1_buf, 0); wire.write_u8(&t1_buf, 0); wire.write_u8(&t1_buf, 0)
+	wire.write_u16_le(&t1_buf, u16(len(yd1))); wire.write_u16_le(&t1_buf, u16(len(zd))); wire.write_u16_le(&t1_buf, u16(len(zd))); wire.write_u16_le(&t1_buf, 0)
+	wire.write_bytes(&t1_buf, yd1); wire.write_bytes(&t1_buf, zd); wire.write_bytes(&t1_buf, zd)
+
+	m1 := test_build_rfx_frame(true, 0, RFX_DWT_REDUCE_EXTRAPOLATE, [][4]u16{{8, 8, 40, 40}}, []RFX_Component_Quant{q6}, []RFX_Progressive_Quant{pq2, pq1}, [][]u8{t1_buf.data[:]})
+	dr1, has_d1, ok1 := rfx_progressive_decode(&dec, 1, 10, m1, out, 128, 64, 128 * 4)
+	testing.expect(t, ok1 && has_d1)
+	testing.expect_value(t, dr1, Rect16{8, 8, 48, 48})
+	// Outside clip rect remains untouched (0x5A)
+	testing.expect_value(t, out[0], u8(0x5A))
+	// Inside clip rect is 128 + 40 = 168
+	testing.expect_value(t, out[(20 * 128 + 20) * 4], u8(168))
+
+	// Pass 2: TILE_UPGRADE pq=2 -> pq=1, SRL=0x00 (all 0s), RAW=0xFF (81 ones -> +2 on LL3 -> 170!)
+	ysrl := [4]u8{0, 0, 0, 0}
+	yraw := [11]u8{0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF}
+	zraw := [11]u8{}
+	t2_buf := wire.write_buf_init(96, context.temp_allocator)
+	wire.write_u16_le(&t2_buf, RFX_WBT_TILE_UPGRADE); wire.write_u32_le(&t2_buf, 26 + 4 + 11 + 4 + 11 + 4 + 11)
+	wire.write_u8(&t2_buf, 0); wire.write_u8(&t2_buf, 0); wire.write_u8(&t2_buf, 0)
+	wire.write_u16_le(&t2_buf, 0); wire.write_u16_le(&t2_buf, 0); wire.write_u8(&t2_buf, 1)
+	wire.write_u16_le(&t2_buf, 4); wire.write_u16_le(&t2_buf, 11)
+	wire.write_u16_le(&t2_buf, 4); wire.write_u16_le(&t2_buf, 11)
+	wire.write_u16_le(&t2_buf, 4); wire.write_u16_le(&t2_buf, 11)
+	wire.write_bytes(&t2_buf, ysrl[:]); wire.write_bytes(&t2_buf, yraw[:])
+	wire.write_bytes(&t2_buf, ysrl[:]); wire.write_bytes(&t2_buf, zraw[:])
+	wire.write_bytes(&t2_buf, ysrl[:]); wire.write_bytes(&t2_buf, zraw[:])
+
+	m2 := test_build_rfx_frame(false, 1, RFX_DWT_REDUCE_EXTRAPOLATE, [][4]u16{{8, 8, 40, 40}}, []RFX_Component_Quant{q6}, []RFX_Progressive_Quant{pq2, pq1}, [][]u8{t2_buf.data[:]})
+	_, _, ok2 := rfx_progressive_decode(&dec, 1, 10, m2, out, 128, 64, 128 * 4)
+	testing.expect(t, ok2)
+	testing.expect_value(t, out[(20 * 128 + 20) * 4], u8(170))
+
+	// Pass 3: TILE_FIRST with RFX_TILE_DIFFERENCE=1, quality=0xFF, LL3=+5 -> 170 + 5 = 175!
+	yc3: [4096]i16
+	yc3[4015] = 5
+	yd3 := test_rlgr1_encode(yc3[:])
+	t3_buf := wire.write_buf_init(64 + len(yd3), context.temp_allocator)
+	wire.write_u16_le(&t3_buf, RFX_WBT_TILE_FIRST); wire.write_u32_le(&t3_buf, u32(23 + len(yd3) + len(zd) + len(zd)))
+	wire.write_u8(&t3_buf, 0); wire.write_u8(&t3_buf, 0); wire.write_u8(&t3_buf, 0)
+	wire.write_u16_le(&t3_buf, 0); wire.write_u16_le(&t3_buf, 0); wire.write_u8(&t3_buf, RFX_TILE_DIFFERENCE); wire.write_u8(&t3_buf, 0xFF)
+	wire.write_u16_le(&t3_buf, u16(len(yd3))); wire.write_u16_le(&t3_buf, u16(len(zd))); wire.write_u16_le(&t3_buf, u16(len(zd))); wire.write_u16_le(&t3_buf, 0)
+	wire.write_bytes(&t3_buf, yd3); wire.write_bytes(&t3_buf, zd); wire.write_bytes(&t3_buf, zd)
+
+	m3 := test_build_rfx_frame(false, 2, RFX_DWT_REDUCE_EXTRAPOLATE, [][4]u16{{8, 8, 40, 40}}, []RFX_Component_Quant{q6}, []RFX_Progressive_Quant{pq2, pq1}, [][]u8{t3_buf.data[:]})
+	_, _, ok3 := rfx_progressive_decode(&dec, 1, 10, m3, out, 128, 64, 128 * 4)
+	testing.expect(t, ok3)
+	testing.expect_value(t, out[(20 * 128 + 20) * 4], u8(175))
+
+	// Malformed truncated block and out-of-bounds tile coordinates must not crash or leak.
+	_, _, ok_bad := rfx_progressive_decode(&dec, 1, 10, m3[:10], out, 128, 64, 128 * 4)
+	testing.expect(t, !ok_bad)
+
+	// Verify context & surface cleanup releases all tile state cleanly.
+	testing.expect_value(t, len(dec.contexts), 1)
+	rfx_progressive_delete_context(&dec, 1, 10)
+	testing.expect_value(t, len(dec.contexts), 0)
+
+	// Re-create on two contexts for surface 2 and verify surface-wide delete frees both.
+	_, _, _ = rfx_progressive_decode(&dec, 2, 1, m1, out, 128, 64, 128 * 4)
+	_, _, _ = rfx_progressive_decode(&dec, 2, 2, m1, out, 128, 64, 128 * 4)
+	testing.expect_value(t, len(dec.contexts), 2)
+	rfx_progressive_delete_surface(&dec, 2)
+	testing.expect_value(t, len(dec.contexts), 0)
+}

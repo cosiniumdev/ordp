@@ -722,3 +722,308 @@ test_tls13_pq_mldsa65_and_group_visibility :: proc(t: ^testing.T) {
 	testing.expect(t, slice.equal(ctr.peer_pubkey, srv_tls.pubkey))
 	fmt.printf("[pq-test] negotiated %s / %s / group=%s / cert=%s\n", ctr.tls_version, ctr.tls_cipher, ctr.tls_group, ctr.cert_key_type)
 }
+
+@(test)
+test_wayland_wire_framing_fd_passing_and_xkb :: proc(t: ^testing.T) {
+	// 1. Verify evdev scancode mapping & XKB modifier tracking
+	testing.expect_value(t, rdp_scancode_to_evdev(0x01, false), u32(1))    // KEY_ESC
+	testing.expect_value(t, rdp_scancode_to_evdev(0x1E, false), u32(30))   // KEY_A
+	testing.expect_value(t, rdp_scancode_to_evdev(0x54, false), u32(99))   // KEY_SYSRQ
+	testing.expect_value(t, rdp_scancode_to_evdev(0x48, true), u32(103))   // KEY_UP
+	testing.expect_value(t, rdp_scancode_to_evdev(0x5B, true), u32(125))   // KEY_LEFTMETA
+
+	xkb: Wayland_XKB
+	wayland_xkb_init(&xkb)
+	defer wayland_xkb_destroy(&xkb)
+	testing.expect(t, len(xkb.keymap_text) > 100)
+	testing.expect(t, wayland_xkb_update_key(&xkb, 42, true)) // LeftShift down
+	testing.expect(t, (xkb.mods_depressed & 1) != 0)
+	testing.expect(t, wayland_xkb_update_key(&xkb, 42, false)) // LeftShift up
+	testing.expect_value(t, xkb.mods_depressed & 1, u32(0))
+	testing.expect(t, wayland_xkb_sync_locks(&xkb, 0x04)) // CapsLock on
+	testing.expect(t, (xkb.mods_locked & xkb.mask_caps) != 0)
+	ev_a, sh_a, ok_a := wayland_xkb_lookup_unicode(&xkb, 'A')
+	testing.expect(t, ok_a && ev_a == 30 && sh_a)
+
+	// 2. Verify Wayland wire framing, SCM_RIGHTS FD passing, and delete_id recycling over socketpair
+	sv: [2]posix.FD
+	testing.expect_value(t, posix.socketpair(.UNIX, .STREAM, .IP, &sv), posix.result.OK)
+	c1 := wl_conn_from_fd(sv[0], false)
+	defer wl_conn_close(&c1)
+	c2 := wl_conn_from_fd(sv[1], false)
+	defer wl_conn_close(&c2)
+
+	// Send a message with string, fixed, u32, and a memfd over SCM_RIGHTS
+	payload := "ordpd-wayland-shm"
+	mfd, mok := wl_create_memfd_with_bytes(transmute([]u8)payload)
+	testing.expect(t, mok && mfd >= 0)
+	defer if mfd >= 0 { posix.close(mfd) }
+
+	id0 := wl_conn_alloc_id(&c1)
+	testing.expect_value(t, id0, u32(2))
+
+	mb := wl_msg_begin(&c1, 42, 7)
+	wl_msg_u32(&mb, id0)
+	wl_msg_string(&mb, "hello-wl")
+	wl_msg_fixed(&mb, 1.5)
+	wl_msg_fd(&mb, mfd)
+	wl_msg_end(&mb)
+	testing.expect(t, wl_conn_flush(&c1))
+
+	testing.expect(t, wl_conn_read_nonblock(&c2))
+	ev, got := wl_conn_next_event(&c2)
+	testing.expect(t, got)
+	testing.expect_value(t, ev.obj_id, u32(42))
+	testing.expect_value(t, ev.opcode, u16(7))
+
+	r := wl_reader_init(ev.payload)
+	got_id, ok0 := wl_read_u32(&r)
+	got_str, ok1 := wl_read_string(&r)
+	got_fix, ok2 := wl_read_fixed(&r)
+	testing.expect(t, ok0 && ok1 && ok2)
+	testing.expect_value(t, got_id, id0)
+	testing.expect_value(t, got_str, "hello-wl")
+	testing.expect(t, got_fix > 1.49 && got_fix < 1.51)
+
+	rx_fd, fd_ok := wl_conn_pop_fd(&c2)
+	testing.expect(t, fd_ok && rx_fd >= 0)
+	defer if rx_fd >= 0 { posix.close(rx_fd) }
+	rbuf: [64]u8
+	rn := posix.read(rx_fd, raw_data(rbuf[:]), len(rbuf))
+	testing.expect_value(t, int(rn), len(payload))
+	testing.expect_value(t, string(rbuf[:int(rn)]), payload)
+
+	// Send wl_display.delete_id(2) back to c1 and verify ID recycling
+	mdel := wl_msg_begin(&c2, WL_DISPLAY_ID, WL_DISPLAY_EVT_DELETE_ID)
+	wl_msg_u32(&mdel, id0)
+	wl_msg_end(&mdel)
+	testing.expect(t, wl_conn_flush(&c2))
+	testing.expect(t, wl_conn_read_nonblock(&c1))
+	_, any_ev := wl_conn_next_event(&c1)
+	testing.expect(t, !any_ev) // delete_id is handled internally
+	testing.expect_value(t, wl_conn_alloc_id(&c1), id0)
+
+	// 3. Verify text/uri-list roundtrip for clipboard files
+	sb := strings.builder_make(0, 64, context.temp_allocator)
+	encode_file_uri(&sb, "/tmp/my file 1.txt")
+	encode_file_uri(&sb, "/home/alice/report%20a.pdf")
+	parsed := parse_file_uri_list(strings.to_string(sb), context.temp_allocator)
+	testing.expect_value(t, len(parsed), 2)
+	if len(parsed) == 2 {
+		testing.expect_value(t, parsed[0], "/tmp/my file 1.txt")
+		testing.expect_value(t, parsed[1], "/home/alice/report%20a.pdf")
+	}
+}
+
+@(test)
+test_headless_wayland_session_capture_and_control :: proc(t: ^testing.T) {
+	if _, _, has_comp := resolve_wayland_compositor(""); !has_comp {
+		return
+	}
+
+	rt_dir := fmt.aprintf("/tmp/ordpd-wl-test-%d", int(posix.getpid()))
+	defer {
+		_ = os.remove_all(rt_dir)
+		delete(rt_dir)
+	}
+
+	mgr := session_mgr_init(rt_dir, .Wayland, "none", false)
+	defer session_mgr_destroy(&mgr)
+
+	ctrl: Control_Server
+	ctrl.fd = -1
+	testing.expect(t, control_server_start(&ctrl, &mgr))
+	defer control_server_stop(&ctrl)
+
+	ms, gen1, ok := session_mgr_acquire(&mgr, "alice", 800, 600)
+	testing.expect(t, ok)
+	testing.expect(t, ms != nil)
+	if !ok || ms == nil {
+		return
+	}
+	testing.expect_value(t, gen1, u64(1))
+	testing.expect(t, ms.is_wayland)
+	testing.expect(t, strings.has_prefix(ms.backend_name, "wayland-"))
+
+	list1, lok1 := control_send_command(rt_dir, "LIST")
+	defer delete(list1)
+	testing.expect(t, lok1)
+	testing.expect(t, strings.contains(list1, "alice"))
+	testing.expect(t, strings.contains(list1, "wayland-"))
+
+	wb: Wayland_Backend
+	wok := wayland_backend_open(&wb, ms.wayland_runtime_dir, ms.wayland_display, 800, 600, 100, true, false)
+	testing.expect(t, wok)
+	if !wok {
+		return
+	}
+	defer wayland_backend_close(&wb)
+
+	testing.expect(t, wayland_wait_for_frame(&wb, 3000))
+	fb: []u8
+	defer delete(fb)
+	view, vok := wayland_capture_view(&wb, &fb, wb.width, wb.height)
+	testing.expect(t, vok && len(view) == wb.width * wb.height * 4)
+	wayland_frame_consumed(&wb)
+
+	// Keymap text (~64KB) must be freed immediately after startup upload
+	testing.expect_value(t, len(wb.xkb.keymap_text), 0)
+
+	// Input injection & clipboard ownership
+	wayland_inject_mouse(&wb, pdu.PTRFLAGS_MOVE, 120, 140, false)
+	wayland_inject_key(&wb, 0x1E, false, false)
+	wayland_inject_key(&wb, 0x1E, false, true)
+	if wb.clip.active {
+		wayland_clipboard_set_text(&wb.clip, &wb.conn, "hello from wayland ordpd")
+		_, _, _ = wayland_poll_events(&wb)
+		testing.expect(t, wayland_clipboard_clear_if_owned(&wb.clip, &wb.conn))
+	}
+
+	// Dynamic resize via zwlr_output_manager_v1 (when supported by compositor)
+	if wb.om_id != 0 {
+		testing.expect(t, wayland_resize(&wb, 1024, 768, 100))
+		testing.expect_value(t, wb.width, 1024)
+		testing.expect_value(t, wb.height, 768)
+		testing.expect(t, wayland_wait_for_frame(&wb, 3000))
+	}
+
+	// Also verify zwlr-screencopy-v1 fallback capture path when advertised by compositor
+	if wb.wlr_sc_mgr_id != 0 && wb.capture_proto != .Wlr_Screencopy {
+		wb_sc: Wayland_Backend
+		testing.expect(t, wayland_backend_open(&wb_sc, ms.wayland_runtime_dir, ms.wayland_display, 1024, 768, 100, false, false, force_wlr_fallback = true))
+		defer wayland_backend_close(&wb_sc)
+		testing.expect_value(t, wb_sc.capture_proto, WL_Capture_Proto.Wlr_Screencopy)
+		testing.expect(t, wayland_wait_for_frame(&wb_sc, 3000))
+		fb_sc: []u8
+		defer delete(fb_sc)
+		view_sc, vok_sc := wayland_capture_view(&wb_sc, &fb_sc, wb_sc.width, wb_sc.height)
+		testing.expect(t, vok_sc && len(view_sc) == wb_sc.width * wb_sc.height * 4)
+		wayland_frame_consumed(&wb_sc)
+	}
+
+	// Detach & reattach preserves the exact same headless Wayland session
+	session_mgr_detach(&mgr, ms, gen1)
+	ms2, gen2, ok2 := session_mgr_acquire(&mgr, "alice", 800, 600)
+	testing.expect(t, ok2 && ms2 == ms)
+	testing.expect_value(t, gen2, u64(2))
+	session_mgr_detach(&mgr, ms2, gen2)
+
+	// Destroy via control socket
+	drep, dok := control_send_command(rt_dir, "DESTROY alice")
+	defer delete(drep)
+	testing.expect(t, dok)
+	testing.expect(t, strings.contains(drep, "Destroyed 1 session"))
+}
+
+@(test)
+test_wayland_long_running_memory_and_fd_bounds :: proc(t: ^testing.T) {
+	// Verify that sustained input bursts, repeated frame/clipboard turnover, orphaned offers,
+	// and stale in-flight send(mime, fd) events never leak memory, object IDs, or FDs.
+	sv: [2]posix.FD
+	testing.expect_value(t, posix.socketpair(.UNIX, .STREAM, .IP, &sv), posix.result.OK)
+
+	wb: Wayland_Backend
+	wb.conn = wl_conn_from_fd(sv[0], false)
+	wb.conn.on_delete_id = wl_on_delete_id
+	wb.conn.on_delete_data = &wb
+	wb.clip.read_fd = -1
+	wb.width = 1920
+	wb.height = 1080
+	wb.vp_id = wl_conn_alloc_id(&wb.conn)
+	wb.vk_id = wl_conn_alloc_id(&wb.conn)
+	wb.dc_mgr_id = wl_conn_alloc_id(&wb.conn)
+	wb.seat_id = wl_conn_alloc_id(&wb.conn)
+	wayland_xkb_init(&wb.xkb)
+	wayland_xkb_release_keymap_text(&wb.xkb)
+	testing.expect(t, wayland_clipboard_init(&wb.clip, &wb.conn, wb.dc_mgr_id, wb.seat_id, true, false))
+	defer wayland_backend_close(&wb)
+
+	peer := wl_conn_from_fd(sv[1], false)
+	defer wl_conn_close(&peer)
+
+	// 1. Pump 5,000 mouse + keyboard + scroll + unicode events while draining peer socket
+	for i in 0 ..< 1000 {
+		wayland_inject_mouse(&wb, pdu.PTRFLAGS_MOVE, u16(i % 1920), u16(i % 1080), false)
+		wayland_inject_mouse(&wb, pdu.PTRFLAGS_WHEEL | pdu.PTRFLAGS_WHEEL_NEGATIVE, u16(i % 1920), u16(i % 1080), false)
+		wayland_inject_key(&wb, 0x2A, false, false) // LeftShift down
+		wayland_inject_key(&wb, 0x1E, false, false) // A down
+		wayland_inject_key(&wb, 0x1E, false, true)  // A up
+		wayland_inject_key(&wb, 0x2A, false, true)  // LeftShift up
+		wayland_inject_unicode(&wb, 'Z', false)
+		wayland_inject_unicode(&wb, 'Z', true)
+		if (i & 7) == 7 {
+			_ = wl_conn_read_nonblock(&peer)
+			clear(&peer.rx_buf)
+			peer.rx_pos = 0
+		}
+	}
+	_ = wl_conn_read_nonblock(&peer)
+	clear(&peer.rx_buf)
+	peer.rx_pos = 0
+	testing.expect(t, !wb.conn.closed)
+	testing.expect(t, cap(wb.conn.tx_buf) <= 65536)
+	testing.expect(t, cap(wb.conn.rx_buf) <= 65536)
+	testing.expect_value(t, len(wb.conn.tx_buf), 0)
+
+	// 2. Simulate 200 clipboard rotations + stale in-flight send(mime, fd) on retired sources
+	id_before := wb.conn.next_id
+	for i in 0 ..< 200 {
+		wayland_clipboard_set_text(&wb.clip, &wb.conn, "clip-payload")
+		old_src := wb.clip.src_id
+		// Replace source before compositor's send(mime, fd) for old_src arrives
+		wayland_clipboard_set_text(&wb.clip, &wb.conn, "clip-payload-2")
+		new_src := wb.clip.src_id
+
+		// Peer sends a stale send(mime, fd) referencing old_src + delete_id(old_src)
+		pfds: [2]posix.FD
+		testing.expect_value(t, posix.pipe(&pfds), posix.result.OK)
+		ms := wl_msg_begin(&peer, old_src, WL_DC_SRC_EVT_SEND)
+		wl_msg_string(&ms, "text/plain;charset=utf-8")
+		wl_msg_fd(&ms, pfds[1])
+		wl_msg_end(&ms)
+		posix.close(pfds[1])
+
+		mdel := wl_msg_begin(&peer, WL_DISPLAY_ID, WL_DISPLAY_EVT_DELETE_ID)
+		wl_msg_u32(&mdel, old_src)
+		wl_msg_end(&mdel)
+		testing.expect(t, wl_conn_flush(&peer))
+
+		_, _, _ = wayland_poll_events(&wb)
+		// Peer pipe read end must observe EOF immediately because stale send FD was closed!
+		b: [1]u8
+		testing.expect_value(t, int(posix.read(pfds[0], &b[0], 1)), 0)
+		posix.close(pfds[0])
+
+		// Also clear and recycle new_src
+		testing.expect(t, wayland_clipboard_clear_if_owned(&wb.clip, &wb.conn))
+		mdel2 := wl_msg_begin(&peer, WL_DISPLAY_ID, WL_DISPLAY_EVT_DELETE_ID)
+		wl_msg_u32(&mdel2, new_src)
+		wl_msg_end(&mdel2)
+		testing.expect(t, wl_conn_flush(&peer))
+		_, _, _ = wayland_poll_events(&wb)
+
+		_ = wl_conn_read_nonblock(&peer)
+		clear(&peer.rx_buf)
+		peer.rx_pos = 0
+	}
+	// Object IDs must have recycled tightly instead of growing linearly across 400 sources
+	testing.expect(t, wb.conn.next_id <= id_before + 8)
+	testing.expect_value(t, len(wb.conn.rx_fds), 0)
+	testing.expect_value(t, len(wb.clip.retired_srcs), 0)
+	testing.expect_value(t, len(wb.clip.read_buf), 0)
+	testing.expect_value(t, cap(wb.clip.read_buf), 0)
+
+	// 3. Simulate 50 orphaned data_offer events (no matching selection): offers must stay bounded
+	for i in 0 ..< 50 {
+		mo := wl_msg_begin(&peer, wb.clip.dev_id, WL_DC_DEV_EVT_DATA_OFFER)
+		wl_msg_u32(&mo, 0xFF000000 + u32(i))
+		wl_msg_end(&mo)
+	}
+	testing.expect(t, wl_conn_flush(&peer))
+	_, _, _ = wayland_poll_events(&wb)
+	_ = wl_conn_read_nonblock(&peer)
+	clear(&peer.rx_buf)
+	peer.rx_pos = 0
+	testing.expect(t, !wb.conn.closed)
+	testing.expect(t, len(wb.clip.offers) <= WL_CLIP_MAX_PENDING_OFFERS)
+}

@@ -28,7 +28,13 @@ Audio_Capture :: struct {
 
 // Run a short command with a strict wall-clock timeout and capture stdout (stderr silenced).
 @(private)
-run_probe_command :: proc(argv_strs: []string, timeout_ms: c.int, allocator := context.temp_allocator) -> (stdout: string, ok: bool) {
+run_probe_command :: proc(
+	argv_strs: []string,
+	timeout_ms: c.int,
+	priv := Child_Priv_Spec{},
+	user_runtime_dir := "",
+	allocator := context.temp_allocator,
+) -> (stdout: string, ok: bool) {
 	pipe_fds: [2]posix.FD
 	if posix.pipe(&pipe_fds) != .OK {
 		return "", false
@@ -42,6 +48,7 @@ run_probe_command :: proc(argv_strs: []string, timeout_ms: c.int, allocator := c
 		argv[i] = strings.clone_to_cstring(s, context.temp_allocator)
 	}
 	argv[len(argv_strs)] = nil
+	c_rt := strings.clone_to_cstring(user_runtime_dir, context.temp_allocator) if len(user_runtime_dir) > 0 else nil
 
 	cpid := posix.fork()
 	if cpid < 0 {
@@ -52,6 +59,12 @@ run_probe_command :: proc(argv_strs: []string, timeout_ms: c.int, allocator := c
 	if cpid == 0 {
 		posix.close(rfd)
 		_ = posix.setsid()
+		if !apply_child_priv_drop(priv) {
+			posix._exit(126)
+		}
+		if c_rt != nil {
+			_ = posix.setenv("XDG_RUNTIME_DIR", c_rt, true)
+		}
 		_ = posix.dup2(wfd, posix.FD(1))
 		posix.close(wfd)
 		devnull := posix.open("/dev/null", {.RDWR})
@@ -117,7 +130,13 @@ run_probe_command :: proc(argv_strs: []string, timeout_ms: c.int, allocator := c
 }
 
 // Probe whether PulseAudio / PipeWire-Pulse is reachable and resolve the monitor source name.
-audio_probe_monitor_source :: proc(requested_device := "", verbose := false, allocator := context.temp_allocator) -> (source_name: string, ok: bool) {
+audio_probe_monitor_source :: proc(
+	requested_device := "",
+	verbose := false,
+	allocator := context.temp_allocator,
+	priv := Child_Priv_Spec{},
+	user_runtime_dir := "",
+) -> (source_name: string, ok: bool) {
 	if _, has_parec := find_executable("parec"); !has_parec {
 		if verbose {
 			fmt.println("[audio] probe: `parec` not found; audio disabled")
@@ -131,7 +150,7 @@ audio_probe_monitor_source :: proc(requested_device := "", verbose := false, all
 		return "", false
 	}
 
-	out, pok := run_probe_command({"pactl", "info"}, 1200, context.temp_allocator)
+	out, pok := run_probe_command({"pactl", "info"}, 1200, priv, user_runtime_dir, context.temp_allocator)
 	if !pok {
 		if verbose {
 			fmt.println("[audio] probe: PulseAudio/PipeWire daemon unreachable or timed out; audio disabled")
@@ -167,13 +186,15 @@ audio_capture_start :: proc(
 	channels: u16,
 	requested_device := "",
 	verbose := false,
+	priv := Child_Priv_Spec{},
+	user_runtime_dir := "",
 ) -> bool {
 	audio_capture_stop(ac)
 	if sample_rate < 8000 || sample_rate > 96000 || channels < 1 || channels > 2 {
 		return false
 	}
 
-	source, pok := audio_probe_monitor_source(requested_device, verbose, context.temp_allocator)
+	source, pok := audio_probe_monitor_source(requested_device, verbose, context.temp_allocator, priv, user_runtime_dir)
 	if !pok {
 		return false
 	}
@@ -202,6 +223,7 @@ audio_capture_start :: proc(
 		argv[i] = strings.clone_to_cstring(s, context.temp_allocator)
 	}
 	argv[len(argv_strs)] = nil
+	c_rt := strings.clone_to_cstring(user_runtime_dir, context.temp_allocator) if len(user_runtime_dir) > 0 else nil
 
 	cpid := posix.fork()
 	if cpid < 0 {
@@ -212,6 +234,12 @@ audio_capture_start :: proc(
 	if cpid == 0 {
 		posix.close(rfd)
 		_ = posix.setsid()
+		if !apply_child_priv_drop(priv) {
+			posix._exit(126)
+		}
+		if c_rt != nil {
+			_ = posix.setenv("XDG_RUNTIME_DIR", c_rt, true)
+		}
 		_ = posix.dup2(wfd, posix.FD(1))
 		posix.close(wfd)
 		devnull := posix.open("/dev/null", {.RDWR})

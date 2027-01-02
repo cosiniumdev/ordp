@@ -35,14 +35,15 @@ print_usage :: proc() {
 	fmt.println("")
 	fmt.println("Options:")
 	fmt.println("  -l, --listen <addr:port>       Bind address and port (default: 0.0.0.0:3389)")
-	fmt.println("  --backend <auto|xorg|xvfb|test> Display backend (default: auto)")
+	fmt.println("  --backend <auto|xorg|xvfb|wayland|test> Display backend (default: auto)")
+	fmt.println("  --wayland-compositor <cmd>     Headless Wayland compositor (default: auto labwc/sway/wayfire)")
 	fmt.println("  --encoder <auto|vaapi|nvenc|x264|none> Video encoder for EGFX AVC420 (default: auto)")
 	fmt.println("  --vaapi-device <path>          DRM render node for VA-API (default: /dev/dri/renderD128)")
 	fmt.println("  --crf <16..40>                 H.264 quality / QP factor (default: 24)")
 	fmt.println("  --no-clipboard                 Disable CLIPRDR clipboard redirection")
 	fmt.println("  --no-audio                     Disable RDPSND audio redirection")
 	fmt.println("  --audio-device <source>        Override PulseAudio/PipeWire capture source")
-	fmt.println("  --session-cmd <cmd>            Desktop/WM command for new X sessions (or 'none')")
+	fmt.println("  --session-cmd <cmd>            Desktop/WM/startup command for new sessions (or 'none')")
 	fmt.println("  --runtime-dir <dir>            Runtime dir for .Xauthority & control socket")
 	fmt.println("  --cert <path>                  TLS certificate PEM (default: ~/.config/ordp/server.crt)")
 	fmt.println("  --key <path>                   TLS private key PEM (default: ~/.config/ordp/server.key)")
@@ -278,6 +279,12 @@ main :: proc() {
 			}
 			i += 1
 			cfg.session_cmd = args[i]
+		case "--wayland-compositor":
+			if i + 1 >= len(args) {
+				os.exit(1)
+			}
+			i += 1
+			cfg.wayland_compositor = args[i]
 		case "--backend":
 			if i + 1 >= len(args) {
 				os.exit(1)
@@ -290,12 +297,14 @@ main :: proc() {
 				cfg.backend = .Xorg
 			case "xvfb":
 				cfg.backend = .Xvfb
+			case "wayland", "wlroots", "wl":
+				cfg.backend = .Wayland
 			case "macos", "sck":
 				cfg.backend = .MacOS
 			case "test":
 				cfg.backend = .Test
 			case:
-				fmt.eprintf("[ordpd] invalid --backend: %s (expected auto|xorg|xvfb|macos|test)\n", args[i])
+				fmt.eprintf("[ordpd] invalid --backend: %s (expected auto|xorg|xvfb|wayland|macos|test)\n", args[i])
 				os.exit(1)
 			}
 		case "--encoder":
@@ -568,7 +577,7 @@ main :: proc() {
 
 	session_mgr_ptr: ^Session_Manager_Arg = nil
 	when ODIN_OS != .Darwin {
-		session_mgr := session_mgr_init(cfg.runtime_dir, cfg.backend, cfg.session_cmd, cfg.verbose, allow_root_login)
+		session_mgr := session_mgr_init(cfg.runtime_dir, cfg.backend, cfg.session_cmd, cfg.verbose, allow_root_login, cfg.wayland_compositor)
 		defer session_mgr_destroy(&session_mgr)
 		session_mgr_ptr = &session_mgr
 

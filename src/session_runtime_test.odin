@@ -203,3 +203,174 @@ test_isolated_sessions_disconnect_and_input :: proc(t: ^testing.T) {
 	sync.mutex_lock(&peer_b.mu); cb1 := peer_b.rx_input_cnt; sync.mutex_unlock(&peer_b.mu)
 	testing.expect(t, cb1 > cb0)
 }
+
+// Verify that an async outbound Connect_Job stalling mid-handshake against a silent/hung peer
+// never interrupts an already-active Session's mouse input stream and cancels cleanly in <400ms.
+@(test)
+test_async_outbound_connect_isolation_and_cancel :: proc(t: ^testing.T) {
+	srv_tls, serr := tls.server_tls_init("", "", "connect-iso-test", false, "rsa")
+	testing.expect_value(t, serr, tls.Error.None)
+	defer tls.server_tls_destroy(&srv_tls)
+
+	// Active peer (Session 1)
+	ln_active, err_act := tls.listener_bind("127.0.0.1", 0)
+	testing.expect_value(t, err_act, tls.Error.None)
+	defer tls.listener_close(&ln_active)
+
+	// Stalled peer (accepts TCP and never responds to X.224, simulating a hung/failing outbound connect)
+	ln_stall, err_st := tls.listener_bind("127.0.0.1", 0)
+	testing.expect_value(t, err_st, tls.Error.None)
+	defer tls.listener_close(&ln_stall)
+
+	Active_Peer :: struct {
+		ln:           ^tls.Listener,
+		srv_tls:      ^tls.Server_TLS,
+		mu:           sync.Mutex,
+		rx_mouse_cnt: int,
+		stop:         bool,
+	}
+	ap := Active_Peer{ln = &ln_active, srv_tls = &srv_tls}
+	ap_th := thread.create_and_start_with_data(&ap, proc(raw: rawptr) {
+		defer free_all(context.temp_allocator)
+		p := cast(^Active_Peer)raw
+		tr, _, aerr := tls.listener_accept(p.ln, false)
+		if aerr != .None {
+			return
+		}
+		defer tls.transport_close(&tr)
+		if tls.transport_accept_tls(&tr, p.srv_tls) != .None {
+			return
+		}
+		tls.transport_set_blocking(&tr, false)
+		fp_default := [?]u8{0x00, 0x05, pdu.FASTPATH_UPDATETYPE_PTR_DEFAULT, 0x00, 0x00}
+		_ = tls.transport_write_all(&tr, fp_default[:])
+
+		buf: [1024]u8
+		for {
+			sync.mutex_lock(&p.mu); do_stop := p.stop; sync.mutex_unlock(&p.mu)
+			if do_stop {
+				break
+			}
+			n, rerr := tls.transport_read(&tr, buf[:])
+			if rerr == .None && n > 0 {
+				sync.mutex_lock(&p.mu); p.rx_mouse_cnt += 1; sync.mutex_unlock(&p.mu)
+			} else if rerr != .Would_Block {
+				break
+			}
+			time.sleep(2 * time.Millisecond)
+		}
+	})
+	testing.expect(t, ap_th != nil)
+	defer {
+		sync.mutex_lock(&ap.mu); ap.stop = true; sync.mutex_unlock(&ap.mu)
+		thread.join(ap_th); thread.destroy(ap_th)
+	}
+
+	Stall_Peer :: struct {
+		ln:   ^tls.Listener,
+		stop: bool,
+	}
+	sp := Stall_Peer{ln = &ln_stall}
+	sp_th := thread.create_and_start_with_data(&sp, proc(raw: rawptr) {
+		defer free_all(context.temp_allocator)
+		p := cast(^Stall_Peer)raw
+		if !tls.listener_poll_accept(p.ln, 2000) {
+			return
+		}
+		tr, _, aerr := tls.listener_accept(p.ln, false)
+		if aerr != .None {
+			return
+		}
+		defer tls.transport_close(&tr)
+		for !sync.atomic_load(&p.stop) {
+			time.sleep(10 * time.Millisecond)
+		}
+	})
+	testing.expect(t, sp_th != nil)
+	defer {
+		sync.atomic_store(&sp.stop, true)
+		thread.join(sp_th); thread.destroy(sp_th)
+	}
+
+	// Start active Session 1
+	tr1, cerr1 := tls.transport_connect("127.0.0.1", ln_active.port, false)
+	testing.expect_value(t, cerr1, tls.Error.None)
+	testing.expect_value(t, tls.transport_upgrade_tls(&tr1), tls.Error.None)
+	tls.transport_set_blocking(&tr1, false)
+
+	s1 := new(Session)
+	s1.profile = config.profile_default()
+	s1.profile.host = "127.0.0.1"
+	s1.profile.port = ln_active.port
+	s1.profile = config.profile_clone(s1.profile)
+	s1.label = strings.clone("active-1")
+	s1.tr = tr1
+	s1.fr = Frame_Reader{buf = make([dynamic]u8, 0, 4096)}
+	s1.frame_payload = make([dynamic]u8, 0, 4096)
+	s1.fp_frag_buf = make([dynamic]u8, 0, 4096)
+	s1.dvc_mgr = dvc.manager_init()
+	s1.clip = cliprdr.client_init()
+	s1.audio_client = rdpsnd.client_init()
+	s1.audin_client = rdpsnd.audin_client_init()
+	s1.audio_svc = dvc.svc_reassembler_init()
+	s1.rdpdr_stub = rdpsnd.rdpdr_stub_init("ordp", false)
+	s1.rdpdr_svc = dvc.svc_reassembler_init()
+	s1.zgfx = egfx.zgfx_init()
+	s1.no_audio = true
+	s1.connected = true
+	s1.stat_window_start = time.tick_now()
+	s1.disp.width = 1280
+	s1.disp.height = 720
+	s1.disp.is_active = true
+	session_start_worker(s1, false, true, true)
+	defer session_stop_and_destroy(s1)
+
+	for _ in 0 ..< 100 {
+		_ = session_refresh_ui_snapshot(s1)
+		if s1.ui_snap.finalized {
+			break
+		}
+		time.sleep(5 * time.Millisecond)
+	}
+	testing.expect(t, s1.ui_snap.finalized)
+
+	// Launch async outbound Connect_Job against the stalled peer
+	prof2 := config.profile_default()
+	prof2.host = "127.0.0.1"
+	prof2.port = ln_stall.port
+	prof2.username = "alice"
+	job := Connect_Job {
+		alloc        = context.allocator,
+		prof         = config.profile_clone(prof2),
+		init_density = 1.0,
+	}
+	defer {
+		config.profile_destroy(&job.prof)
+		if len(job.err_msg) > 0 { delete(job.err_msg) }
+		if len(job.new_pin_sha) > 0 { delete(job.new_pin_sha) }
+	}
+
+	cth := thread.create_and_start_with_data(&job, connect_job_worker_proc)
+	testing.expect(t, cth != nil)
+
+	// While Connect_Job is stalled mid-handshake, pump 20 mouse moves to Session 1; all must flow smoothly.
+	for i in 0 ..< 20 {
+		mpkt := pdu.encode_fast_path_mouse_event(pdu.PTRFLAGS_MOVE, u16(100 + i * 5), u16(200 + i * 3), context.temp_allocator)
+		session_send_input(s1, mpkt, true)
+		time.sleep(5 * time.Millisecond)
+	}
+	sync.mutex_lock(&ap.mu); rx_during := ap.rx_mouse_cnt; sync.mutex_unlock(&ap.mu)
+	testing.expect(t, rx_during >= 5)
+	testing.expect(t, !sync.atomic_load(&job.done)) // Confirm Connect_Job was genuinely stalled while mouse flowed!
+
+	// Cancel Connect_Job and confirm it unwinds cleanly within <400ms (not waiting for the 10s RCVTIMEO).
+	cancel_t0 := time.tick_now()
+	sync.atomic_store(&job.cancel_flag, true)
+	thread.join(cth)
+	thread.destroy(cth)
+	cancel_ms := time.duration_milliseconds(time.tick_since(cancel_t0))
+	testing.expect(t, cancel_ms < 400.0)
+	testing.expect(t, sync.atomic_load(&job.done))
+	testing.expect(t, !job.ok)
+	testing.expect(t, job.session == nil)
+}

@@ -59,8 +59,9 @@ Server_Config :: struct {
 	clipboard_ttl:   time.Duration,
 	no_audio:        bool,
 	audio_device: string,
-	session_cmd:     string,
-	runtime_dir:     string,
+	session_cmd:        string,
+	wayland_compositor: string,
+	runtime_dir:        string,
 	virtual_display: bool,
 	virtual_w:       int,
 	virtual_h:       int,
@@ -124,6 +125,8 @@ Session :: struct {
 	mac_dirty:          bool,
 	use_x11:            bool,
 	x11_dirty:          bool,
+	use_wl:             bool,
+	wl_dirty:           bool,
 }
 
 when ODIN_OS == .Darwin {
@@ -135,6 +138,7 @@ when ODIN_OS == .Darwin {
 		managed:   ^Managed_Session,
 		x11:       X11_Backend,
 		xclip:     X11_Clipboard,
+		wl:        Wayland_Backend,
 		audio_cap: Audio_Capture,
 	}
 }
@@ -365,7 +369,20 @@ handle_rdpsnd_client_pdu :: proc(s: ^Session, payload: []u8) -> tls.Error {
 	} else {
 		if ev.ready_changed && s.audio_backend_ok && !s.audio_cap.active && !s.audio_cap.failed {
 			fmt_sel := s.rdpsnd_srv.selected_format
-			if !audio_capture_start(&s.audio_cap, fmt_sel.samples_per_sec, fmt_sel.channels, s.cfg.audio_device, s.cfg.verbose) {
+			audio_priv: Child_Priv_Spec
+			user_rt := ""
+			if s.managed != nil {
+				if posix.getuid() == 0 && s.managed.owner_uid != 0 {
+					if uid_id, uok := lookup_user_identity(s.managed.username, context.temp_allocator); uok {
+						audio_priv = prepare_child_priv_spec(&uid_id, context.temp_allocator)
+					}
+				}
+				cand_rt := fmt.tprintf("/run/user/%d", u32(s.managed.owner_uid))
+				if os.exists(cand_rt) {
+					user_rt = cand_rt
+				}
+			}
+			if !audio_capture_start(&s.audio_cap, fmt_sel.samples_per_sec, fmt_sel.channels, s.cfg.audio_device, s.cfg.verbose, audio_priv, user_rt) {
 				s.audio_backend_ok = false
 				s.audio_cap.failed = true
 				_ = send_rdpsnd_pdu(s, rdpsnd.encode_server_close(context.temp_allocator))
@@ -399,6 +416,11 @@ handle_cliprdr_svc :: proc(s: ^Session, raw_svc: []u8) -> tls.Error {
 				macos_clipboard_set_files(&s.mac, res.remote_files)
 			}
 			fmt.printf("[ordpd] %s: clipboard received %d file(s) -> macOS pasteboard\n", s.peer_ip, len(res.remote_files))
+		} else {
+			if s.use_wl && s.wl.clip.active {
+				wayland_clipboard_set_files(&s.wl.clip, &s.wl.conn, res.remote_files)
+				fmt.printf("[ordpd] %s: clipboard received %d file(s) -> Wayland\n", s.peer_ip, len(res.remote_files))
+			}
 		}
 	} else if res.has_remote_png && len(res.remote_png) > 0 {
 		when ODIN_OS == .Darwin {
@@ -407,6 +429,13 @@ handle_cliprdr_svc :: proc(s: ^Session, raw_svc: []u8) -> tls.Error {
 			}
 			if s.cfg.verbose {
 				fmt.printf("[ordpd] clipboard client -> macOS (%d bytes PNG)\n", len(res.remote_png))
+			}
+		} else {
+			if s.use_wl && s.wl.clip.active {
+				wayland_clipboard_set_png(&s.wl.clip, &s.wl.conn, res.remote_png)
+				if s.cfg.verbose {
+					fmt.printf("[ordpd] clipboard client -> Wayland (%d bytes PNG)\n", len(res.remote_png))
+				}
 			}
 		}
 	} else if res.has_remote_text {
@@ -418,11 +447,16 @@ handle_cliprdr_svc :: proc(s: ^Session, raw_svc: []u8) -> tls.Error {
 				fmt.printf("[ordpd] clipboard client -> macOS (%d bytes)\n", len(res.remote_text))
 			}
 		} else {
-			if s.use_x11 && s.xclip.active {
+			if s.use_wl && s.wl.clip.active {
+				wayland_clipboard_set_text(&s.wl.clip, &s.wl.conn, res.remote_text)
+				if s.cfg.verbose {
+					fmt.printf("[ordpd] clipboard client -> Wayland (%d bytes)\n", len(res.remote_text))
+				}
+			} else if s.use_x11 && s.xclip.active {
 				x11_clipboard_set_text(&s.xclip, res.remote_text)
-			}
-			if s.cfg.verbose {
-				fmt.printf("[ordpd] clipboard client -> X11 (%d bytes)\n", len(res.remote_text))
+				if s.cfg.verbose {
+					fmt.printf("[ordpd] clipboard client -> X11 (%d bytes)\n", len(res.remote_text))
+				}
 			}
 		}
 	}
@@ -434,7 +468,7 @@ handle_cliprdr_svc :: proc(s: ^Session, raw_svc: []u8) -> tls.Error {
 // ============================================================================
 
 @(private)
-session_set_dimensions :: proc(s: ^Session, w, h: int, alloc_fb := true) {
+session_set_dimensions :: proc(s: ^Session, w, h: int, alloc_fb := true, alloc_prev := true) {
 	cw := clamp(w, 200, 8192) & ~int(1)
 	ch := clamp(h, 200, 8192)
 	s.width = cw
@@ -443,9 +477,11 @@ session_set_dimensions :: proc(s: ^Session, w, h: int, alloc_fb := true) {
 	delete(s.prev_fb)
 	s.fb = nil
 	s.prev_fb = nil
+	n := cw * ch * 4
 	if alloc_fb {
-		n := cw * ch * 4
 		s.fb = make([]u8, n)
+	}
+	if alloc_prev {
 		s.prev_fb = make([]u8, n)
 	}
 	s.cursor_x = clamp(s.cursor_x, 0, cw - 1)
@@ -455,7 +491,7 @@ session_set_dimensions :: proc(s: ^Session, w, h: int, alloc_fb := true) {
 
 @(private)
 session_alloc_framebuffer :: proc(s: ^Session, w, h: int) {
-	session_set_dimensions(s, w, h, true)
+	session_set_dimensions(s, w, h, true, true)
 }
 
 @(private)
@@ -652,7 +688,17 @@ send_dirty_frame :: proc(s: ^Session, tick_ms: u64) -> tls.Error {
 			cur_fb = s.fb
 		}
 	} else {
-		if s.use_x11 {
+		if s.use_wl {
+			if !s.full_redraw && !s.wl_dirty {
+				return .None
+			}
+			view, ok := wayland_capture_view(&s.wl, &s.fb, s.width, s.height)
+			if !ok {
+				return .None
+			}
+			cur_fb = view
+			s.wl_dirty = false
+		} else if s.use_x11 {
 			if !s.full_redraw && !s.x11_dirty {
 				return .None
 			}
@@ -665,6 +711,11 @@ send_dirty_frame :: proc(s: ^Session, tick_ms: u64) -> tls.Error {
 		} else {
 			render_test_pattern(s, tick_ms)
 			cur_fb = s.fb
+		}
+	}
+	when ODIN_OS != .Darwin {
+		defer if s.use_wl {
+			wayland_frame_consumed(&s.wl)
 		}
 	}
 
@@ -876,6 +927,10 @@ handle_drdynvc_payload :: proc(s: ^Session, raw_svc: []u8) -> tls.Error {
 		open_disp := true
 		when ODIN_OS == .Darwin {
 			open_disp = !s.use_mac
+		} else {
+			if s.use_wl {
+				open_disp = s.wl.om_id != 0
+			}
 		}
 		if open_disp {
 			if werr := send_drdynvc_control(s, dvc.encode_create_request(DISP_DVC_ID, dvc.DISP_CHANNEL_NAME, context.temp_allocator)); werr != .None {
@@ -937,7 +992,24 @@ handle_drdynvc_payload :: proc(s: ^Session, raw_svc: []u8) -> tls.Error {
 							}
 						}
 					} else {
-						if s.use_x11 {
+						if s.use_wl {
+							if wayland_resize(&s.wl, int(layout.width), int(layout.height), layout.desktop_scale) {
+								if s.managed != nil {
+									s.managed.width = s.wl.width
+									s.managed.height = s.wl.height
+								}
+								s.desktop_scale = s.wl.scale
+								session_set_dimensions(s, s.wl.width, s.wl.height, alloc_fb = false, alloc_prev = true)
+								if s.avc420_enabled {
+									crf := s.cfg.crf if s.cfg.crf > 0 else 24
+									s.avc420_enabled = h264_encoder_init(&s.h264, s.width, s.height, s.cfg.encoder_mode, crf, s.cfg.verbose, s.cfg.vaapi_device)
+								}
+								s.wl_dirty = true
+								if s.egfx_ready {
+									return send_egfx_surface_setup(s, delete_existing = true)
+								}
+							}
+						} else if s.use_x11 {
 							if x11_resize(&s.x11, int(layout.width), int(layout.height)) {
 								if s.managed != nil {
 									s.managed.width = s.x11.width
@@ -1057,6 +1129,9 @@ handle_client_connection :: proc(
 			x11_clipboard_destroy(&s.xclip)
 			if s.use_x11 {
 				x11_backend_close(&s.x11)
+			}
+			if s.use_wl {
+				wayland_backend_close(&s.wl)
 			}
 			if s.managed != nil && s.session_mgr != nil {
 				session_mgr_detach(s.session_mgr, s.managed, s.attach_gen)
@@ -1182,9 +1257,12 @@ handle_client_connection :: proc(
 	s.desktop_scale = gcc.desktop_scale_factor
 	when ODIN_OS == .Darwin {
 		// Defer allocating 66 MB 4K CPU framebuffers until we know whether macOS zero-copy 420v is active.
-		session_set_dimensions(&s, int(gcc.desktop_width), int(gcc.desktop_height), alloc_fb = (cfg.backend == .Test || cfg.encoder_mode == .None))
+		want_fb := (cfg.backend == .Test || cfg.encoder_mode == .None)
+		session_set_dimensions(&s, int(gcc.desktop_width), int(gcc.desktop_height), alloc_fb = want_fb, alloc_prev = want_fb)
 	} else {
-		session_alloc_framebuffer(&s, int(gcc.desktop_width), int(gcc.desktop_height))
+		// Defer allocating CPU framebuffers until desktop backend (Wayland zero-copy SHM / X11 / Test) opens.
+		want_fb := (cfg.backend == .Test || session_mgr == nil)
+		session_set_dimensions(&s, int(gcc.desktop_width), int(gcc.desktop_height), alloc_fb = want_fb, alloc_prev = want_fb)
 	}
 	s.cursor_x = s.width / 2
 	s.cursor_y = s.height / 2
@@ -1289,7 +1367,8 @@ handle_client_connection :: proc(
 				s.use_mac = true
 				s.mac_dirty = true
 				s.attach_gen = s.mac.attach_gen
-				session_set_dimensions(&s, s.mac.width, s.mac.height, alloc_fb = !s.mac.zero_copy_nv12)
+				need_cpu_fb := !s.mac.zero_copy_nv12
+				session_set_dimensions(&s, s.mac.width, s.mac.height, alloc_fb = need_cpu_fb, alloc_prev = need_cpu_fb)
 			} else if cfg.backend == .MacOS {
 				fmt.eprintf("[ordpd] %s: failed to open macOS ScreenCaptureKit desktop backend\n", s.peer_ip)
 				return
@@ -1305,33 +1384,54 @@ handle_client_connection :: proc(
 			user_key := s.username if len(s.username) > 0 else "anonymous"
 			ms, gen, acq_ok := session_mgr_acquire(session_mgr, user_key, s.width, s.height)
 			if acq_ok {
-				xb, xok := x11_backend_open(ms.display_str, ms.xauth_path, cfg.verbose, ms.owner_uid, ms.owner_gid)
-				if xok {
-					s.managed = ms
-					s.attach_gen = gen
-					s.x11 = xb
-					s.use_x11 = true
-					s.x11_dirty = true
-					// If reattaching with a new client resolution, try XRandR resize; otherwise match live X11 screen.
-					if xb.width != s.width || xb.height != s.height {
-						_ = x11_resize(&s.x11, s.width, s.height)
-					}
-					ms.width = s.x11.width
-					ms.height = s.x11.height
-					session_alloc_framebuffer(&s, s.x11.width, s.x11.height)
-					if !cfg.no_clipboard && s.cliprdr_channel_id != 0 {
-						_ = x11_clipboard_init(&s.xclip, &s.x11, cfg.verbose)
+				if ms.is_wayland {
+					want_clip := !cfg.no_clipboard && s.cliprdr_channel_id != 0
+					if wayland_backend_open(&s.wl, ms.wayland_runtime_dir, ms.wayland_display, s.width, s.height, s.desktop_scale, want_clip, cfg.verbose) {
+						s.managed = ms
+						s.attach_gen = gen
+						s.use_wl = true
+						s.wl_dirty = true
+						ms.width = s.wl.width
+						ms.height = s.wl.height
+						// Wayland capture returns a zero-copy wl_shm view; s.fb is allocated lazily only on Y-flip/conversion.
+						session_set_dimensions(&s, s.wl.width, s.wl.height, alloc_fb = false, alloc_prev = true)
+					} else {
+						fmt.eprintf("[ordpd] %s: failed to open Wayland display %s/%s\n", s.peer_ip, ms.wayland_runtime_dir, ms.wayland_display)
+						session_mgr_detach(session_mgr, ms, gen)
+						return
 					}
 				} else {
-					fmt.eprintf("[ordpd] %s: failed to open X11 display %s\n", s.peer_ip, ms.display_str)
-					session_mgr_detach(session_mgr, ms, gen)
-					return
+					xb, xok := x11_backend_open(ms.display_str, ms.xauth_path, cfg.verbose, ms.owner_uid, ms.owner_gid)
+					if xok {
+						s.managed = ms
+						s.attach_gen = gen
+						s.x11 = xb
+						s.use_x11 = true
+						s.x11_dirty = true
+						// If reattaching with a new client resolution, try XRandR resize; otherwise match live X11 screen.
+						if xb.width != s.width || xb.height != s.height {
+							_ = x11_resize(&s.x11, s.width, s.height)
+						}
+						ms.width = s.x11.width
+						ms.height = s.x11.height
+						session_alloc_framebuffer(&s, s.x11.width, s.x11.height)
+						if !cfg.no_clipboard && s.cliprdr_channel_id != 0 {
+							_ = x11_clipboard_init(&s.xclip, &s.x11, cfg.verbose)
+						}
+					} else {
+						fmt.eprintf("[ordpd] %s: failed to open X11 display %s\n", s.peer_ip, ms.display_str)
+						session_mgr_detach(session_mgr, ms, gen)
+						return
+					}
 				}
-			} else if cfg.backend == .Xorg || cfg.backend == .Xvfb {
+			} else if cfg.backend == .Xorg || cfg.backend == .Xvfb || cfg.backend == .Wayland {
 				fmt.eprintf("[ordpd] %s: failed to start headless %v session\n", s.peer_ip, cfg.backend)
 				return
 			} else {
-				fmt.eprintf("[ordpd] %s: no Xorg/Xvfb available; falling back to test-pattern backend\n", s.peer_ip)
+				fmt.eprintf("[ordpd] %s: no Xorg/Xvfb/Wayland compositor available; falling back to test-pattern backend\n", s.peer_ip)
+				if len(s.fb) < s.width * s.height * 4 {
+					session_alloc_framebuffer(&s, s.width, s.height)
+				}
 			}
 		}
 	}
@@ -1411,7 +1511,20 @@ handle_client_connection :: proc(
 		}
 	} else {
 		if !cfg.no_audio && !s.client_no_audio && (s.drdynvc_channel_id != 0 || s.rdpsnd_channel_id != 0) {
-			_, s.audio_backend_ok = audio_probe_monitor_source(cfg.audio_device, cfg.verbose, context.temp_allocator)
+			audio_priv: Child_Priv_Spec
+			user_rt := ""
+			if s.managed != nil {
+				if posix.getuid() == 0 && s.managed.owner_uid != 0 {
+					if uid_id, uok := lookup_user_identity(s.managed.username, context.temp_allocator); uok {
+						audio_priv = prepare_child_priv_spec(&uid_id, context.temp_allocator)
+					}
+				}
+				cand_rt := fmt.tprintf("/run/user/%d", u32(s.managed.owner_uid))
+				if os.exists(cand_rt) {
+					user_rt = cand_rt
+				}
+			}
+			_, s.audio_backend_ok = audio_probe_monitor_source(cfg.audio_device, cfg.verbose, context.temp_allocator, audio_priv, user_rt)
 		}
 	}
 
@@ -1470,9 +1583,9 @@ handle_client_connection :: proc(
 			}
 		}
 
-		// Poll client TLS socket, desktop wake/event FD, and audio capture pipe together.
+		// Poll client TLS socket, desktop wake/event FD, clipboard pipe FD, and audio capture pipe together.
 		if !tls.transport_has_buffered_data(&s.tr) {
-			pfds: [3]posix.pollfd
+			pfds: [4]posix.pollfd
 			pfds[0] = posix.pollfd{fd = posix.FD(s.tr.sock), events = {.IN}}
 			nfds := posix.nfds_t(1)
 			when ODIN_OS == .Darwin {
@@ -1481,7 +1594,14 @@ handle_client_connection :: proc(
 					nfds += 1
 				}
 			} else {
-				if s.use_x11 && s.x11.conn_fd >= 0 {
+				if s.use_wl && s.wl.conn.fd >= 0 {
+					pfds[nfds] = posix.pollfd{fd = s.wl.conn.fd, events = {.IN}}
+					nfds += 1
+					if s.wl.clip.active && s.wl.clip.read_fd >= 0 {
+						pfds[nfds] = posix.pollfd{fd = s.wl.clip.read_fd, events = {.IN}}
+						nfds += 1
+					}
+				} else if s.use_x11 && s.x11.conn_fd >= 0 {
 					pfds[nfds] = posix.pollfd{fd = s.x11.conn_fd, events = {.IN}}
 					nfds += 1
 				}
@@ -1509,7 +1629,7 @@ handle_client_connection :: proc(
 					if reopen_ok {
 						if resized {
 							fmt.printf("[ordpd] %s: macOS display reconfigured -> %dx%d\n", s.peer_ip, s.mac.width, s.mac.height)
-							session_set_dimensions(&s, s.mac.width, s.mac.height, alloc_fb = !s.mac.zero_copy_nv12)
+							session_set_dimensions(&s, s.mac.width, s.mac.height, alloc_fb = !s.mac.zero_copy_nv12, alloc_prev = !s.mac.zero_copy_nv12)
 							if s.avc420_enabled {
 								crf := s.cfg.crf if s.cfg.crf > 0 else 24
 								s.avc420_enabled = h264_encoder_init(&s.h264, s.width, s.height, s.cfg.encoder_mode, crf, s.cfg.verbose, s.cfg.vaapi_device)
@@ -1566,7 +1686,73 @@ handle_client_connection :: proc(
 				}
 			}
 		} else {
-			if s.use_x11 {
+			if s.use_wl {
+				dmg, resized, wl_clip := wayland_poll_events(&s.wl, context.temp_allocator)
+				if s.wl.conn.closed {
+					disc := pdu.encode_mcs_disconnect_provider(context.temp_allocator)
+					_ = tls.transport_write_all(&s.tr, disc)
+					s.running = false
+					break
+				}
+				if resized && (s.wl.width != s.width || s.wl.height != s.height) {
+					if s.managed != nil {
+						s.managed.width = s.wl.width
+						s.managed.height = s.wl.height
+					}
+					session_set_dimensions(&s, s.wl.width, s.wl.height, alloc_fb = false, alloc_prev = true)
+					if s.avc420_enabled {
+						crf := s.cfg.crf if s.cfg.crf > 0 else 24
+						s.avc420_enabled = h264_encoder_init(&s.h264, s.width, s.height, s.cfg.encoder_mode, crf, s.cfg.verbose, s.cfg.vaapi_device)
+					}
+					if s.egfx_ready {
+						s.frames_in_flight = 0
+						if werr := send_egfx_surface_setup(&s, delete_existing = true); werr != .None {
+							s.running = false
+							break
+						}
+					}
+					s.wl_dirty = true
+					s.full_redraw = true
+				}
+				if dmg {
+					s.wl_dirty = true
+				}
+				if wl_clip.kind != .None && !cfg.no_clipboard && s.cliprdr_channel_id != 0 {
+					switch wl_clip.kind {
+					case .Files:
+						if fl, ok := cliprdr.server_announce_local_files(&s.clip_srv, wl_clip.files, context.temp_allocator); ok {
+							if werr := send_svc_payload(&s, s.cliprdr_channel_id, fl, dvc.CHANNEL_FLAG_SHOW_PROTOCOL); werr != .None {
+								s.running = false
+								break
+							}
+							fmt.printf("[ordpd] %s: clipboard offering %d Wayland file(s) -> client\n", s.peer_ip, len(s.clip_srv.local_files))
+						}
+					case .PNG:
+						if fl, ok := cliprdr.server_announce_local_png(&s.clip_srv, wl_clip.png, context.temp_allocator); ok {
+							if werr := send_svc_payload(&s, s.cliprdr_channel_id, fl, dvc.CHANNEL_FLAG_SHOW_PROTOCOL); werr != .None {
+								s.running = false
+								break
+							}
+							if cfg.verbose {
+								fmt.printf("[ordpd] clipboard Wayland -> client (%d bytes PNG)\n", len(wl_clip.png))
+							}
+						}
+					case .Text:
+						fl := cliprdr.server_announce_local_text(&s.clip_srv, wl_clip.text, context.temp_allocator)
+						if werr := send_svc_payload(&s, s.cliprdr_channel_id, fl, dvc.CHANNEL_FLAG_SHOW_PROTOCOL); werr != .None {
+							s.running = false
+							break
+						}
+						if cfg.verbose {
+							fmt.printf("[ordpd] clipboard Wayland -> client (%d bytes)\n", len(wl_clip.text))
+						}
+					case .None:
+					}
+					if !s.running {
+						break
+					}
+				}
+			} else if s.use_x11 {
 				dmg, new_x11_text, has_new_text := x11_poll_events(&s.x11, &s.xclip, context.temp_allocator)
 				if dmg {
 					s.x11_dirty = true
@@ -1595,7 +1781,9 @@ handle_client_connection :: proc(
 						os_cleared = macos_clipboard_clear_if_injected(&s.mac)
 					}
 				} else {
-					if s.use_x11 && s.xclip.active {
+					if s.use_wl && s.wl.clip.active {
+						os_cleared = wayland_clipboard_clear_if_owned(&s.wl.clip, &s.wl.conn)
+					} else if s.use_x11 && s.xclip.active {
 						os_cleared = x11_clipboard_clear_if_owned(&s.xclip)
 					}
 				}
@@ -1650,7 +1838,9 @@ handle_client_connection :: proc(
 									}
 								}
 							} else {
-								if s.use_x11 {
+								if s.use_wl {
+									wayland_inject_mouse(&s.wl, ev.ptr_flags, ev.x, ev.y, false)
+								} else if s.use_x11 {
 									x11_inject_mouse(&s.x11, ev.ptr_flags, ev.x, ev.y, false)
 								} else {
 									s.cursor_x = clamp(int(ev.x), 0, max(s.width - 1, 0))
@@ -1671,7 +1861,9 @@ handle_client_connection :: proc(
 									s.cursor_y = clamp(int(ev.y), 0, max(s.height - 1, 0))
 								}
 							} else {
-								if s.use_x11 {
+								if s.use_wl {
+									wayland_inject_mouse(&s.wl, ev.ptr_flags, ev.x, ev.y, true)
+								} else if s.use_x11 {
 									x11_inject_mouse(&s.x11, ev.ptr_flags, ev.x, ev.y, true)
 								} else {
 									s.cursor_x = clamp(int(ev.x), 0, max(s.width - 1, 0))
@@ -1687,7 +1879,9 @@ handle_client_connection :: proc(
 									s.last_key_time = time.now()
 								}
 							} else {
-								if s.use_x11 {
+								if s.use_wl {
+									wayland_inject_key(&s.wl, ev.scancode, ev.extended, ev.release)
+								} else if s.use_x11 {
 									x11_inject_key(&s.x11, ev.scancode, ev.extended, ev.release)
 								} else if !ev.release {
 									s.last_scancode = ev.scancode
@@ -1706,7 +1900,9 @@ handle_client_connection :: proc(
 									s.last_key_time = time.now()
 								}
 							} else {
-								if s.use_x11 {
+								if s.use_wl {
+									wayland_inject_unicode(&s.wl, ev.unicode, ev.release)
+								} else if s.use_x11 {
 									x11_inject_unicode(&s.x11, ev.unicode, ev.release)
 								} else if !ev.release {
 									s.last_scancode = u8(ev.unicode & 0xFF)
@@ -1714,6 +1910,11 @@ handle_client_connection :: proc(
 								}
 							}
 						case .Sync:
+							when ODIN_OS != .Darwin {
+								if s.use_wl {
+									wayland_sync_locks(&s.wl, ev.sync_flags)
+								}
+							}
 						}
 					}
 				}

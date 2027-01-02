@@ -52,6 +52,7 @@ Surface_Info :: struct {
 	origin_x: int,
 	origin_y: int,
 	mapped:   bool,
+	pixels:   []u8, // Lazily allocated BGRA32 shadow buffer for RFX Progressive
 }
 
 Wasm_Session :: struct {
@@ -86,6 +87,7 @@ Wasm_Session :: struct {
 	// DVC & Sub-channels
 	dvc_mgr:          dvc.Manager,
 	zgfx:             egfx.ZGFX_Decompressor,
+	rfx_prog:         egfx.RFX_Progressive_Decoder,
 	clip:             cliprdr.Client,
 	audio_client:     rdpsnd.Client,
 	audio_svc:        dvc.SVC_Reassembler,
@@ -166,11 +168,15 @@ session_cleanup :: proc(s: ^Wasm_Session) {
 	delete(s.join_channels)
 	dvc.manager_destroy(&s.dvc_mgr)
 	egfx.zgfx_destroy(&s.zgfx)
+	egfx.rfx_progressive_destroy(&s.rfx_prog)
 	cliprdr.client_destroy(&s.clip)
 	rdpsnd.client_destroy(&s.audio_client)
 	dvc.svc_reassembler_destroy(&s.audio_svc)
 	rdpsnd.rdpdr_stub_destroy(&s.rdpdr_stub)
 	dvc.svc_reassembler_destroy(&s.rdpdr_svc)
+	for _, surf in s.surfaces {
+		delete(surf.pixels)
+	}
 	delete(s.surfaces)
 	free(s)
 }
@@ -247,6 +253,7 @@ ordp_session_start :: proc "c" (
 	s.join_channels = make([dynamic]u16, 0, 8)
 	s.dvc_mgr = dvc.manager_init()
 	s.zgfx = egfx.zgfx_init()
+	s.rfx_prog = egfx.rfx_progressive_init()
 	s.clip = cliprdr.client_init()
 	s.audio_client = rdpsnd.client_init()
 	s.audio_svc = dvc.svc_reassembler_init()
@@ -727,12 +734,20 @@ handle_egfx :: proc(s: ^Wasm_Session, raw_dvc: []u8) {
 			if rg, e := egfx.decode_reset_graphics(pdu_item.payload); e == .None {
 				s.width = int(rg.width)
 				s.height = int(rg.height)
+				for _, surf in s.surfaces {
+					delete(surf.pixels)
+				}
 				clear(&s.surfaces)
+				egfx.rfx_progressive_reset(&s.rfx_prog)
 				js_on_reset_gfx(i32(s.width), i32(s.height))
 			}
 
 		case egfx.CMD_CREATESURFACE:
 			if cs, e := egfx.decode_create_surface(pdu_item.payload); e == .None {
+				if old, exists := s.surfaces[cs.surface_id]; exists {
+					delete(old.pixels)
+				}
+				egfx.rfx_progressive_delete_surface(&s.rfx_prog, cs.surface_id)
 				s.surfaces[cs.surface_id] = Surface_Info{width = int(cs.width), height = int(cs.height)}
 			}
 
@@ -740,7 +755,11 @@ handle_egfx :: proc(s: ^Wasm_Session, raw_dvc: []u8) {
 			if len(pdu_item.payload) >= 2 {
 				dc := wire.read_cursor_init(pdu_item.payload)
 				sid, _ := wire.read_u16_le(&dc)
+				if old, exists := s.surfaces[sid]; exists {
+					delete(old.pixels)
+				}
 				delete_key(&s.surfaces, sid)
+				egfx.rfx_progressive_delete_surface(&s.rfx_prog, sid)
 			}
 
 		case egfx.CMD_MAPSURFACETOOUTPUT:
@@ -797,6 +816,42 @@ handle_egfx :: proc(s: ^Wasm_Session, raw_dvc: []u8) {
 						}
 					}
 				}
+			}
+
+		case egfx.CMD_WIRETOSURFACE_2:
+			if w2, e := egfx.decode_wire_to_surface_2(pdu_item.payload); e == .None && w2.codec_id == egfx.CODEC_CAPROGRESSIVE {
+				if surf, exists := &s.surfaces[w2.surface_id]; exists && surf.width > 0 && surf.height > 0 {
+					if surf.pixels == nil {
+						surf.pixels = make([]u8, surf.width * surf.height * 4)
+					}
+					if dr, has_dirty, ok := egfx.rfx_progressive_decode(&s.rfx_prog, w2.surface_id, w2.codec_context_id, w2.bitmap_data, surf.pixels, surf.width, surf.height, surf.width * 4); ok && has_dirty {
+						x0 := int(dr.left)
+						y0 := int(dr.top)
+						rw := int(dr.right) - x0
+						rh := int(dr.bottom) - y0
+						if rw > 0 && rh > 0 {
+							rgba := make([]u8, rw * rh * 4, context.temp_allocator)
+							for row in 0 ..< rh {
+								src_off := ((y0 + row) * surf.width + x0) * 4
+								dst_off := row * rw * 4
+								for col in 0 ..< rw {
+									si := src_off + col * 4
+									di := dst_off + col * 4
+									rgba[di + 0] = surf.pixels[si + 2]
+									rgba[di + 1] = surf.pixels[si + 1]
+									rgba[di + 2] = surf.pixels[si + 0]
+									rgba[di + 3] = 255
+								}
+							}
+							js_on_rgba_rect(i32(surf.origin_x + x0), i32(surf.origin_y + y0), i32(rw), i32(rh), raw_data(rgba), i32(len(rgba)))
+						}
+					}
+				}
+			}
+
+		case egfx.CMD_DELETEENCODINGCONTEXT:
+			if dec, e := egfx.decode_delete_encoding_context(pdu_item.payload); e == .None {
+				egfx.rfx_progressive_delete_context(&s.rfx_prog, dec.surface_id, dec.codec_context_id)
 			}
 
 		case egfx.CMD_ENDFRAME:

@@ -374,6 +374,54 @@ decode_wire_to_surface_1 :: proc(payload: []u8) -> (w2s: Wire_To_Surface_1, err:
 	}, .None
 }
 
+// RDPGFX_WIRE_TO_SURFACE_PDU_2 (MS-RDPEGFX 2.2.2.2) — used for CODEC_CAPROGRESSIVE (0x0009).
+Wire_To_Surface_2 :: struct {
+	surface_id:       u16,
+	codec_id:         u16,
+	codec_context_id: u32,
+	pixel_format:     u8,
+	bitmap_data:      []u8,
+}
+
+decode_wire_to_surface_2 :: proc(payload: []u8) -> (w2s: Wire_To_Surface_2, err: Error) {
+	c := wire.read_cursor_init(payload)
+	sid, e0 := wire.read_u16_le(&c)
+	cid, e1 := wire.read_u16_le(&c)
+	ctx_id, e2 := wire.read_u32_le(&c)
+	pf, e3 := wire.read_u8(&c)
+	data_len, e4 := wire.read_u32_le(&c)
+	if e0 != .None || e1 != .None || e2 != .None || e3 != .None || e4 != .None {
+		return w2s, .Wire_Error
+	}
+	data, e5 := wire.read_slice(&c, int(data_len))
+	if e5 != .None {
+		return w2s, .Wire_Error
+	}
+	return Wire_To_Surface_2 {
+		surface_id       = sid,
+		codec_id         = cid,
+		codec_context_id = ctx_id,
+		pixel_format     = pf,
+		bitmap_data      = data,
+	}, .None
+}
+
+// RDPGFX_DELETE_ENCODING_CONTEXT_PDU (MS-RDPEGFX 2.2.2.3)
+Delete_Encoding_Context :: struct {
+	surface_id:       u16,
+	codec_context_id: u32,
+}
+
+decode_delete_encoding_context :: proc(payload: []u8) -> (dec: Delete_Encoding_Context, err: Error) {
+	c := wire.read_cursor_init(payload)
+	sid, e0 := wire.read_u16_le(&c)
+	ctx_id, e1 := wire.read_u32_le(&c)
+	if e0 != .None || e1 != .None {
+		return dec, .Wire_Error
+	}
+	return Delete_Encoding_Context{surface_id = sid, codec_context_id = ctx_id}, .None
+}
+
 // RFX_AVC420_BITMAP_STREAM (MS-RDPEGFX 2.2.4.4)
 // Extracts the dirty regions and the raw H.264 Annex B NAL bitstream for hardware decoding.
 AVC420_Stream :: struct {

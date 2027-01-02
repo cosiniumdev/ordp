@@ -13,40 +13,45 @@ import "core:sys/posix"
 import "core:time"
 import "../wire"
 
-// Persistent Headless X Session Manager (Linux & FreeBSD, zero systemd dependency).
-// Launches rootless Xorg (xf86-video-dummy) or Xvfb via `-displayfd`, manages private 0600
-// MIT-MAGIC-COOKIE-1 `.Xauthority` files, spawns desktop/WM sessions, persists across RDP
-// disconnects, auto-reaps on WM logout, and tears down cleanly via control socket commands.
+// Persistent Headless Session Manager (Linux & FreeBSD, zero systemd dependency).
+// Supports both headless X11 (Xorg xf86-video-dummy / Xvfb via `-displayfd` with 0600
+// `.Xauthority`) and headless Wayland (wlroots compositors: labwc / sway / wayfire with
+// per-session 0700 XDG_RUNTIME_DIR). Sessions persist across RDP disconnects, auto-reap
+// on logout, isolate per-user UIDs, and tear down cleanly via control socket commands.
 
 Managed_Session :: struct {
-	id:              u32,
-	username:        string,
-	owner_uid:       posix.uid_t,
-	owner_gid:       posix.gid_t,
-	display_num:     int,
-	display_str:     string,
-	backend_name:    string,
-	xauth_path:      string,
-	xorg_conf_path:  string,
-	x_pid:           posix.pid_t,
-	wm_pid:          posix.pid_t,
-	width:           int,
-	height:          int,
-	created_at:      time.Time,
-	attach_gen:      u64,
-	attached_client: bool,
-	destroyed:       bool,
+	id:                  u32,
+	username:            string,
+	owner_uid:           posix.uid_t,
+	owner_gid:           posix.gid_t,
+	is_wayland:          bool,
+	display_num:         int,
+	display_str:         string,
+	backend_name:        string,
+	xauth_path:          string,
+	xorg_conf_path:      string,
+	wayland_runtime_dir: string,
+	wayland_display:     string,
+	x_pid:               posix.pid_t, // X server PID (X11) or Wayland compositor PID (Wayland)
+	wm_pid:              posix.pid_t,
+	width:               int,
+	height:              int,
+	created_at:          time.Time,
+	attach_gen:          u64,
+	attached_client:     bool,
+	destroyed:           bool,
 }
 
 Session_Manager :: struct {
-	mu:               sync.Mutex,
-	runtime_dir:      string,
-	backend:          Backend_Kind,
-	session_cmd:      string,
-	allow_root_login: bool,
-	verbose:          bool,
-	next_id:          u32,
-	sessions:         [dynamic]^Managed_Session,
+	mu:                 sync.Mutex,
+	runtime_dir:        string,
+	backend:            Backend_Kind,
+	session_cmd:        string,
+	wayland_compositor: string,
+	allow_root_login:   bool,
+	verbose:            bool,
+	next_id:            u32,
+	sessions:           [dynamic]^Managed_Session,
 }
 
 SYSTEM_RUNTIME_DIR :: "/var/run/ordpd"
@@ -71,26 +76,28 @@ session_mgr_init :: proc(
 	session_cmd := "",
 	verbose := false,
 	allow_root_login := false,
+	wayland_compositor := "",
 	allocator := context.allocator,
 ) -> Session_Manager {
 	dir := strings.clone(runtime_dir, allocator) if len(runtime_dir) > 0 else default_runtime_dir(allocator)
 	_ = os.make_directory_all(dir)
 	c_dir := strings.clone_to_cstring(dir, context.temp_allocator)
 	if posix.getuid() == 0 {
-		// System daemon mode: 0755 so local users can reach ordpd.sock; per-session xauth files stay 0600 per-user.
+		// System daemon mode: 0755 so local users can reach ordpd.sock; per-session xauth/wayland dirs stay 0600/0700 per-user.
 		_ = posix.chmod(c_dir, {.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IXGRP, .IROTH, .IXOTH})
 	} else {
 		_ = posix.chmod(c_dir, {.IRUSR, .IWUSR, .IXUSR}) // 0700 private runtime dir
 	}
 
 	return Session_Manager {
-		runtime_dir      = dir,
-		backend          = backend,
-		session_cmd      = strings.clone(session_cmd, allocator),
-		allow_root_login = allow_root_login,
-		verbose          = verbose,
-		next_id          = 1,
-		sessions         = make([dynamic]^Managed_Session, 0, 8, allocator),
+		runtime_dir        = dir,
+		backend            = backend,
+		session_cmd        = strings.clone(session_cmd, allocator),
+		wayland_compositor = strings.clone(wayland_compositor, allocator),
+		allow_root_login   = allow_root_login,
+		verbose            = verbose,
+		next_id            = 1,
+		sessions           = make([dynamic]^Managed_Session, 0, 8, allocator),
 	}
 }
 
@@ -103,6 +110,7 @@ session_mgr_destroy :: proc(m: ^Session_Manager) {
 	delete(m.sessions)
 	delete(m.runtime_dir)
 	delete(m.session_cmd)
+	delete(m.wayland_compositor)
 	sync.mutex_unlock(&m.mu)
 }
 
@@ -473,6 +481,274 @@ spawn_wm_session :: proc(display_str, xauth_path, cmd_str: string, priv: Child_P
 	return cpid
 }
 
+// ============================================================================
+// Headless Wayland Compositor Probing, Spawning & Session Launch
+// ============================================================================
+
+@(private)
+resolve_wayland_compositor :: proc(configured: string) -> (cmd_path: string, short_name: string, ok: bool) {
+	if len(configured) > 0 {
+		if p, found := find_executable(configured); found {
+			base := configured
+			if slash := strings.last_index_byte(base, '/'); slash >= 0 && slash + 1 < len(base) {
+				base = base[slash + 1:]
+			}
+			return p, base, true
+		}
+		return "", "", false
+	}
+	// Prefer floating stacking wlroots compositors (labwc, wayfire) for desktop RDP UX, then sway.
+	candidates := [?]string{
+		"labwc",
+		"wayfire",
+		"sway",
+	}
+	for name in candidates {
+		if p, found := find_executable(name); found {
+			return p, name, true
+		}
+	}
+	return "", "", false
+}
+
+@(private)
+resolve_wayland_session_command :: proc(configured: string, user_home := "") -> string {
+	if len(configured) > 0 {
+		if strings.equal_fold(configured, "none") {
+			return ""
+		}
+		return configured
+	}
+	home := user_home if len(user_home) > 0 else os.get_env("HOME", context.temp_allocator)
+	if len(home) > 0 {
+		wl_custom := fmt.tprintf("%s/.ordpd-wayland-session", home)
+		if posix.access(strings.clone_to_cstring(wl_custom, context.temp_allocator), {.X_OK}) == .OK {
+			return wl_custom
+		}
+		custom := fmt.tprintf("%s/.ordpd-session", home)
+		if posix.access(strings.clone_to_cstring(custom, context.temp_allocator), {.X_OK}) == .OK {
+			return custom
+		}
+	}
+	// Launch a lightweight Wayland-native terminal so new headless sessions open ready for interaction.
+	candidates := [?]string{
+		"foot",
+		"alacritty",
+		"kitty",
+		"xfce4-terminal",
+		"konsole",
+		"gnome-terminal",
+	}
+	for c_name in candidates {
+		if _, ok := find_executable(c_name); ok {
+			return c_name
+		}
+	}
+	return ""
+}
+
+@(private)
+probe_wayland_socket_ready :: proc(wl_rt_dir: string) -> (display_name: string, ok: bool) {
+	candidates := [?]string{
+		"wayland-0", "wayland-1", "wayland-2", "wayland-3",
+		"wayland-4", "wayland-5", "wayland-6", "wayland-7",
+	}
+	for name in candidates {
+		sock_path := fmt.tprintf("%s/%s", wl_rt_dir, name)
+		addr, addr_len, aok := make_unix_addr(sock_path)
+		if !aok {
+			continue
+		}
+		fd := posix.socket(.UNIX, .STREAM)
+		if fd < 0 {
+			continue
+		}
+		if posix.connect(fd, cast(^posix.sockaddr)&addr, addr_len) == .OK {
+			posix.close(fd)
+			return name, true
+		}
+		posix.close(fd)
+	}
+	return "", false
+}
+
+// Spawn a headless wlroots Wayland compositor inside an isolated 0700 per-session XDG_RUNTIME_DIR.
+@(private)
+spawn_wayland_compositor :: proc(
+	comp_path: string,
+	wl_rt_dir: string,
+	log_path: string,
+	priv: Child_Priv_Spec,
+	owner_uid: posix.uid_t,
+	force_pixman: bool,
+	timeout_ms: int,
+	verbose: bool,
+) -> (pid: posix.pid_t, wl_display: string, ok: bool) {
+	c_comp := strings.clone_to_cstring(comp_path, context.temp_allocator)
+	c_rt := strings.clone_to_cstring(wl_rt_dir, context.temp_allocator)
+	c_log := strings.clone_to_cstring(log_path, context.temp_allocator) if (verbose && len(log_path) > 0) else nil
+
+	// Preserve existing user PipeWire/PulseAudio socket location across isolated XDG_RUNTIME_DIR.
+	user_run_dir := fmt.tprintf("/run/user/%d", u32(owner_uid))
+	pulse_sock := fmt.tprintf("%s/pulse/native", user_run_dir)
+	c_pulse: cstring = nil
+	if os.exists(pulse_sock) {
+		c_pulse = strings.clone_to_cstring(fmt.tprintf("unix:%s", pulse_sock), context.temp_allocator)
+	}
+	c_pw_dir: cstring = nil
+	if os.exists(fmt.tprintf("%s/pipewire-0", user_run_dir)) {
+		c_pw_dir = strings.clone_to_cstring(user_run_dir, context.temp_allocator)
+	}
+
+	argv := [2]cstring{c_comp, nil}
+
+	cpid := posix.fork()
+	if cpid < 0 {
+		return 0, "", false
+	}
+	if cpid == 0 {
+		_ = posix.setsid()
+		if !apply_child_priv_drop(priv) {
+			posix._exit(126)
+		}
+		_ = posix.unsetenv("DISPLAY")
+		_ = posix.unsetenv("WAYLAND_DISPLAY")
+		_ = posix.unsetenv("WAYLAND_SOCKET")
+		_ = posix.setenv("XDG_RUNTIME_DIR", c_rt, true)
+		_ = posix.setenv("XDG_SESSION_TYPE", "wayland", true)
+		_ = posix.setenv("WLR_BACKENDS", "headless", true)
+		_ = posix.setenv("WLR_LIBINPUT_NO_DEVICES", "1", true)
+		_ = posix.setenv("WLR_HEADLESS_OUTPUTS", "1", true)
+		if force_pixman {
+			_ = posix.setenv("WLR_RENDERER", "pixman", true)
+		}
+		if c_pulse != nil {
+			_ = posix.setenv("PULSE_SERVER", c_pulse, false)
+		}
+		if c_pw_dir != nil {
+			_ = posix.setenv("PIPEWIRE_RUNTIME_DIR", c_pw_dir, false)
+		}
+		devnull := posix.open("/dev/null", {.RDWR})
+		if devnull >= 0 {
+			_ = posix.dup2(devnull, posix.FD(0))
+			if devnull > 2 {
+				posix.close(devnull)
+			}
+		}
+		out_fd := posix.FD(-1)
+		if c_log != nil {
+			out_fd = posix.open(c_log, {.WRONLY, .CREAT, .TRUNC}, {.IRUSR, .IWUSR})
+		}
+		if out_fd < 0 {
+			out_fd = posix.open("/dev/null", {.WRONLY})
+		}
+		if out_fd >= 0 {
+			_ = posix.dup2(out_fd, posix.FD(1))
+			_ = posix.dup2(out_fd, posix.FD(2))
+			if out_fd > 2 {
+				posix.close(out_fd)
+			}
+		}
+		_ = posix.execvp(argv[0], raw_data(argv[:]))
+		posix._exit(127)
+	}
+
+	deadline := time.time_add(time.now(), time.Duration(timeout_ms) * time.Millisecond)
+	for time.now()._nsec < deadline._nsec {
+		if !pid_is_alive(cpid) {
+			if verbose {
+				fmt.eprintf("[session-mgr] headless compositor %s (pixman=%v) exited early\n", comp_path, force_pixman)
+			}
+			return 0, "", false
+		}
+		if disp, ready := probe_wayland_socket_ready(wl_rt_dir); ready {
+			return cpid, disp, true
+		}
+		time.sleep(25 * time.Millisecond)
+	}
+
+	if verbose {
+		fmt.eprintf("[session-mgr] timed out waiting for Wayland socket in %s\n", wl_rt_dir)
+	}
+	kill_and_reap(cpid, true)
+	return 0, "", false
+}
+
+@(private)
+spawn_wayland_session_cmd :: proc(
+	wl_rt_dir, wl_display, cmd_str: string,
+	priv: Child_Priv_Spec,
+	owner_uid: posix.uid_t,
+	verbose: bool,
+) -> posix.pid_t {
+	if len(cmd_str) == 0 {
+		return 0
+	}
+	full_cmd := cmd_str
+	if _, has_dbus := find_executable("dbus-run-session"); has_dbus && !strings.contains(cmd_str, "dbus-run-session") {
+		full_cmd = fmt.tprintf("dbus-run-session -- %s", cmd_str)
+	}
+
+	c_rt := strings.clone_to_cstring(wl_rt_dir, context.temp_allocator)
+	c_disp := strings.clone_to_cstring(wl_display, context.temp_allocator)
+	c_cmd := strings.clone_to_cstring(full_cmd, context.temp_allocator)
+
+	user_run_dir := fmt.tprintf("/run/user/%d", u32(owner_uid))
+	pulse_sock := fmt.tprintf("%s/pulse/native", user_run_dir)
+	c_pulse: cstring = nil
+	if os.exists(pulse_sock) {
+		c_pulse = strings.clone_to_cstring(fmt.tprintf("unix:%s", pulse_sock), context.temp_allocator)
+	}
+	c_pw_dir: cstring = nil
+	if os.exists(fmt.tprintf("%s/pipewire-0", user_run_dir)) {
+		c_pw_dir = strings.clone_to_cstring(user_run_dir, context.temp_allocator)
+	}
+
+	argv := [4]cstring{"/bin/sh", "-c", c_cmd, nil}
+
+	cpid := posix.fork()
+	if cpid < 0 {
+		return 0
+	}
+	if cpid == 0 {
+		_ = posix.setsid()
+		if !apply_child_priv_drop(priv) {
+			posix._exit(126)
+		}
+		_ = posix.unsetenv("DISPLAY")
+		_ = posix.setenv("XDG_RUNTIME_DIR", c_rt, true)
+		_ = posix.setenv("WAYLAND_DISPLAY", c_disp, true)
+		_ = posix.setenv("XDG_SESSION_TYPE", "wayland", true)
+		_ = posix.setenv("GDK_BACKEND", "wayland", true)
+		_ = posix.setenv("QT_QPA_PLATFORM", "wayland", true)
+		_ = posix.setenv("MOZ_ENABLE_WAYLAND", "1", true)
+		_ = posix.setenv("SDL_VIDEODRIVER", "wayland", true)
+		if c_pulse != nil {
+			_ = posix.setenv("PULSE_SERVER", c_pulse, false)
+		}
+		if c_pw_dir != nil {
+			_ = posix.setenv("PIPEWIRE_RUNTIME_DIR", c_pw_dir, false)
+		}
+		devnull := posix.open("/dev/null", {.RDWR})
+		if devnull >= 0 {
+			_ = posix.dup2(devnull, posix.FD(0))
+			_ = posix.dup2(devnull, posix.FD(1))
+			_ = posix.dup2(devnull, posix.FD(2))
+			if devnull > 2 {
+				posix.close(devnull)
+			}
+		}
+		_ = posix.execvp(argv[0], raw_data(argv[:]))
+		posix._exit(127)
+	}
+
+	if verbose {
+		fmt.printf("[session-mgr] launched Wayland session cmd pid=%d (uid=%d) on %s/%s: %s\n",
+			int(cpid), int(owner_uid), wl_rt_dir, wl_display, full_cmd)
+	}
+	return cpid
+}
+
 @(private)
 teardown_session_locked :: proc(ms: ^Managed_Session) {
 	ms.destroyed = true
@@ -491,6 +767,9 @@ teardown_session_locked :: proc(ms: ^Managed_Session) {
 	if len(ms.xorg_conf_path) > 0 {
 		_ = os.remove(ms.xorg_conf_path)
 	}
+	if len(ms.wayland_runtime_dir) > 0 {
+		_ = os.remove_all(ms.wayland_runtime_dir)
+	}
 }
 
 @(private)
@@ -500,6 +779,8 @@ free_managed_session :: proc(ms: ^Managed_Session) {
 	delete(ms.backend_name)
 	delete(ms.xauth_path)
 	delete(ms.xorg_conf_path)
+	delete(ms.wayland_runtime_dir)
+	delete(ms.wayland_display)
 	free(ms)
 }
 
@@ -568,6 +849,103 @@ session_mgr_acquire :: proc(
 	id := m.next_id
 	m.next_id += 1
 
+	// Determine whether to try Wayland before Xorg dummy in Auto mode
+	// (prefer Wayland on Wayland-session hosts, or when explicitly requested).
+	host_is_wayland := strings.equal_fold(os.get_env("XDG_SESSION_TYPE", context.temp_allocator), "wayland") ||
+	                   len(os.get_env("WAYLAND_DISPLAY", context.temp_allocator)) > 0
+
+	try_wayland := proc(
+		m: ^Session_Manager,
+		id: u32,
+		username: string,
+		ident: User_Identity,
+		priv: Child_Priv_Spec,
+		w, h: int,
+	) -> (ms: ^Managed_Session, ok: bool) {
+		comp_path, comp_short, has_comp := resolve_wayland_compositor(m.wayland_compositor)
+		if !has_comp {
+			if m.backend == .Wayland || m.verbose {
+				if len(m.wayland_compositor) > 0 {
+					fmt.eprintf("[session-mgr] headless Wayland compositor '%s' not found in PATH\n", m.wayland_compositor)
+				} else {
+					fmt.eprintln("[session-mgr] no headless wlroots Wayland compositor found in PATH (tried: labwc, wayfire, sway; install e.g. 'sudo dnf install labwc foot' or pass --wayland-compositor <cmd>)")
+				}
+			}
+			return nil, false
+		}
+		wl_rt_dir := fmt.aprintf("%s/wl-%d", m.runtime_dir, id)
+		if os.make_directory_all(wl_rt_dir) != nil {
+			if m.backend == .Wayland || m.verbose {
+				fmt.eprintf("[session-mgr] failed to create Wayland runtime dir %s\n", wl_rt_dir)
+			}
+			delete(wl_rt_dir)
+			return nil, false
+		}
+		c_wl_rt := strings.clone_to_cstring(wl_rt_dir, context.temp_allocator)
+		if posix.getuid() == 0 && ident.uid != 0 {
+			_ = posix.chown(c_wl_rt, ident.uid, ident.gid)
+		}
+		_ = posix.chmod(c_wl_rt, {.IRUSR, .IWUSR, .IXUSR}) // 0700 required by Wayland spec
+
+		log_path := fmt.tprintf("%s/compositor.log", wl_rt_dir)
+		has_dri := os.exists("/dev/dri/renderD128")
+		comp_pid, wl_disp, spawned := spawn_wayland_compositor(comp_path, wl_rt_dir, log_path, priv, ident.uid, !has_dri, 4000, m.verbose)
+		// If GPU render node failed (e.g. missing render group permissions or headless VM), retry with pixman.
+		if !spawned && has_dri {
+			comp_pid, wl_disp, spawned = spawn_wayland_compositor(comp_path, wl_rt_dir, log_path, priv, ident.uid, true, 4000, m.verbose)
+		}
+		if !spawned || comp_pid <= 0 || len(wl_disp) == 0 {
+			if m.verbose {
+				if log_bytes, rerr := os.read_entire_file(log_path, context.temp_allocator); rerr == nil && len(log_bytes) > 0 {
+					tail := strings.trim_space(string(log_bytes))
+					if len(tail) > 1024 {
+						tail = tail[len(tail) - 1024:]
+					}
+					fmt.eprintf("[session-mgr] compositor (%s) log:\n%s\n", comp_short, tail)
+				}
+			}
+			_ = os.remove_all(wl_rt_dir)
+			delete(wl_rt_dir)
+			return nil, false
+		}
+
+		ses_cmd := resolve_wayland_session_command(m.session_cmd, ident.home)
+		wm_pid := spawn_wayland_session_cmd(wl_rt_dir, wl_disp, ses_cmd, priv, ident.uid, m.verbose)
+
+		ms = new(Managed_Session)
+		ms.id = id
+		ms.username = strings.clone(username)
+		ms.owner_uid = ident.uid
+		ms.owner_gid = ident.gid
+		ms.is_wayland = true
+		ms.display_num = -1
+		ms.display_str = strings.clone(wl_disp)
+		ms.backend_name = fmt.aprintf("wayland-%s", comp_short)
+		ms.wayland_runtime_dir = wl_rt_dir
+		ms.wayland_display = strings.clone(wl_disp)
+		ms.x_pid = comp_pid
+		ms.wm_pid = wm_pid
+		ms.width = w
+		ms.height = h
+		ms.created_at = time.now()
+		ms.attach_gen = 1
+		ms.attached_client = true
+
+		append(&m.sessions, ms)
+		fmt.printf("[session-mgr] started persistent Wayland session #%d for '%s' (uid=%d) on %s/%s (%s, %dx%d, pid=%d, app_pid=%d)\n",
+			ms.id, ms.username, int(ms.owner_uid), ms.wayland_runtime_dir, ms.wayland_display, ms.backend_name, w, h, int(ms.x_pid), int(ms.wm_pid))
+		return ms, true
+	}
+
+	if m.backend == .Wayland || (m.backend == .Auto && host_is_wayland) {
+		if wl_ms, wl_ok := try_wayland(m, id, username, ident, priv, w, h); wl_ok {
+			return wl_ms, wl_ms.attach_gen, true
+		}
+		if m.backend == .Wayland {
+			return nil, 0, false
+		}
+	}
+
 	xauth_path := fmt.aprintf("%s/xauth-%d", m.runtime_dir, id)
 	cookie: [16]u8
 	crypto.rand_bytes(cookie[:])
@@ -614,7 +992,16 @@ session_mgr_acquire :: proc(
 		}
 	}
 
-	// Fallback to Xvfb when backend is Auto (and Xorg dummy couldn't start) or explicit Xvfb
+	// In Auto mode on hosts without Xorg dummy, prefer headless Wayland over fixed-size Xvfb.
+	if x_pid == 0 && m.backend == .Auto && !host_is_wayland {
+		if wl_ms, wl_ok := try_wayland(m, id, username, ident, priv, w, h); wl_ok {
+			_ = os.remove(xauth_path)
+			delete(xauth_path)
+			return wl_ms, wl_ms.attach_gen, true
+		}
+	}
+
+	// Fallback to Xvfb when backend is Auto (and neither Xorg dummy nor Wayland could start) or explicit Xvfb
 	if x_pid == 0 && (m.backend == .Auto || m.backend == .Xvfb) {
 		if _, has_xvfb := find_executable("Xvfb"); has_xvfb {
 			screen_spec := fmt.tprintf("%dx%dx24", w, h)

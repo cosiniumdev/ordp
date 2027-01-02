@@ -804,6 +804,7 @@ prompt_connection :: proc(
 	shared_font: ^Dialog_Font = nil,
 	on_tick: proc(userdata: rawptr) = nil,
 	on_tick_data: rawptr = nil,
+	on_other_event: proc(userdata: rawptr, ev: ^sdl.Event) = nil,
 	verbose := false,
 	allocator := context.allocator,
 ) -> (res: Connection_Prompt_Result) {
@@ -818,9 +819,11 @@ prompt_connection :: proc(
 			fmt.eprintf("[ordp] SDL_Init failed for connection dialog: %s\n", sdl.GetError())
 			return res
 		}
+		ui_wake_register_event()
 	}
 	defer {
 		if !was_init {
+			ui_wake_reset_event()
 			sdl.Quit()
 			when ODIN_OS == .Linux {
 				_ = sdl.SetHint(sdl.HINT_RENDER_DRIVER, "")
@@ -1182,6 +1185,8 @@ prompt_connection :: proc(
 	open_in_new := default_new_window
 	dirty := true
 	last_blink := true
+	has_pending_ev := false
+	pending_ev: sdl.Event
 
 	can_submit :: proc(host_buf, user_buf: ^[dynamic]u8) -> bool {
 		return len(strings.trim_space(string(host_buf[:]))) > 0 && len(strings.trim_space(string(user_buf[:]))) > 0
@@ -1189,6 +1194,7 @@ prompt_connection :: proc(
 
 	for !done {
 		free_all(context.temp_allocator)
+		clear_ui_wake_pending()
 		if on_tick != nil {
 			on_tick(on_tick_data)
 		}
@@ -1198,7 +1204,7 @@ prompt_connection :: proc(
 				break
 			}
 			if menu_act == .About {
-				show_about_dialog(font, on_tick, on_tick_data)
+				show_about_dialog(font, on_tick, on_tick_data, on_other_event)
 				dirty = true
 			}
 		}
@@ -1219,10 +1225,23 @@ prompt_connection :: proc(
 		}
 
 		ev: sdl.Event
-		for sdl.PollEvent(&ev) {
+		had_other_ev := false
+		for {
+			if has_pending_ev {
+				ev = pending_ev
+				has_pending_ev = false
+			} else if !sdl.PollEvent(&ev) {
+				break
+			}
+			if is_ui_wake_event(&ev) {
+				continue
+			}
 			ev_win := event_window_id(&ev)
-			if ev_win != 0 && ev_win != dialog_win_id {
-				// Ignore events belonging to background RDP windows while modal dialog is active.
+			if (ev_win != 0 && ev_win != dialog_win_id) || ev.type == .CLIPBOARD_UPDATE {
+				if on_other_event != nil {
+					on_other_event(on_tick_data, &ev)
+					had_other_ev = true
+				}
 				continue
 			}
 
@@ -1797,7 +1816,16 @@ prompt_connection :: proc(
 			}
 		}
 
-		time.sleep(16 * time.Millisecond)
+		if had_other_ev && on_tick != nil {
+			on_tick(on_tick_data)
+		}
+		if !done && !has_pending_ev {
+			wait_ev: sdl.Event
+			if sdl.WaitEventTimeout(&wait_ev, 50) && !is_ui_wake_event(&wait_ev) {
+				pending_ev = wait_ev
+				has_pending_ev = true
+			}
+		}
 	}
 
 	if accepted {
@@ -1862,6 +1890,7 @@ prompt_certificate_trust :: proc(
 	shared_font: ^Dialog_Font = nil,
 	on_tick: proc(userdata: rawptr) = nil,
 	on_tick_data: rawptr = nil,
+	on_other_event: proc(userdata: rawptr, ev: ^sdl.Event) = nil,
 	verbose := false,
 ) -> bool {
 	was_init := sdl.WasInit({.VIDEO}) != {}
@@ -1874,9 +1903,11 @@ prompt_certificate_trust :: proc(
 			fmt.eprintf("[ordp] SDL_Init failed for certificate dialog: %s\n", sdl.GetError())
 			return false
 		}
+		ui_wake_register_event()
 	}
 	defer {
 		if !was_init {
+			ui_wake_reset_event()
 			sdl.Quit()
 			when ODIN_OS == .Linux {
 				_ = sdl.SetHint(sdl.HINT_RENDER_DRIVER, "")
@@ -1991,9 +2022,12 @@ prompt_certificate_trust :: proc(
 	done := false
 	accepted := false
 	dirty := true
+	has_pending_ev := false
+	pending_ev: sdl.Event
 
 	for !done {
 		free_all(context.temp_allocator)
+		clear_ui_wake_pending()
 		if on_tick != nil {
 			on_tick(on_tick_data)
 		}
@@ -2003,15 +2037,29 @@ prompt_certificate_trust :: proc(
 				break
 			}
 			if menu_act == .About {
-				show_about_dialog(font, on_tick, on_tick_data)
+				show_about_dialog(font, on_tick, on_tick_data, on_other_event)
 				dirty = true
 			}
 		}
 
 		ev: sdl.Event
-		for sdl.PollEvent(&ev) {
+		had_other_ev := false
+		for {
+			if has_pending_ev {
+				ev = pending_ev
+				has_pending_ev = false
+			} else if !sdl.PollEvent(&ev) {
+				break
+			}
+			if is_ui_wake_event(&ev) {
+				continue
+			}
 			ev_win := event_window_id(&ev)
-			if ev_win != 0 && ev_win != dialog_win_id {
+			if (ev_win != 0 && ev_win != dialog_win_id) || ev.type == .CLIPBOARD_UPDATE {
+				if on_other_event != nil {
+					on_other_event(on_tick_data, &ev)
+					had_other_ev = true
+				}
 				continue
 			}
 			#partial switch ev.type {
@@ -2144,10 +2192,263 @@ prompt_certificate_trust :: proc(
 			}
 		}
 
-		time.sleep(16 * time.Millisecond)
+		if had_other_ev && on_tick != nil {
+			on_tick(on_tick_data)
+		}
+		if !done && !has_pending_ev {
+			wait_ev: sdl.Event
+			if sdl.WaitEventTimeout(&wait_ev, 50) && !is_ui_wake_event(&wait_ev) {
+				pending_ev = wait_ev
+				has_pending_ev = true
+			}
+		}
 	}
 
 	return accepted
+}
+
+// Show a non-blocking "Connecting..." progress window while an outbound connection runs on a worker thread.
+// Keeps all existing RDP windows fully interactive (routing frames, mouse, keyboard, and clipboard events)
+// and wakes immediately when `is_done` reports completion or when the user cancels.
+// Returns true if the user explicitly cancelled the connection attempt.
+show_connecting_dialog :: proc(
+	host: string,
+	port: u16,
+	shared_font: ^Dialog_Font = nil,
+	is_done: proc(userdata: rawptr) -> bool = nil,
+	on_tick: proc(userdata: rawptr) = nil,
+	on_tick_data: rawptr = nil,
+	on_other_event: proc(userdata: rawptr, ev: ^sdl.Event) = nil,
+) -> (cancelled: bool) {
+	was_init := sdl.WasInit({.VIDEO}) != {}
+	if !was_init {
+		when ODIN_OS == .Linux {
+			_ = sdl.SetHint(sdl.HINT_RENDER_DRIVER, "software")
+			_ = sdl.SetHint(sdl.HINT_FRAMEBUFFER_ACCELERATION, "0")
+		}
+		if !sdl.Init({.VIDEO, .EVENTS}) {
+			return false
+		}
+		ui_wake_register_event()
+	}
+	defer {
+		if !was_init {
+			ui_wake_reset_event()
+			sdl.Quit()
+			when ODIN_OS == .Linux {
+				_ = sdl.SetHint(sdl.HINT_RENDER_DRIVER, "")
+				_ = sdl.SetHint(sdl.HINT_FRAMEBUFFER_ACCELERATION, "")
+			}
+		}
+	}
+
+	local_font: Dialog_Font
+	font := shared_font
+	if font == nil {
+		local_font = dialog_font_load()
+		font = &local_font
+	}
+	defer {
+		if shared_font == nil {
+			dialog_font_destroy(&local_font)
+		}
+	}
+
+	win_w :: 380
+	win_h :: 132
+	win_flags := sdl.WindowFlags{.HIGH_PIXEL_DENSITY}
+	when ODIN_OS == .Darwin {
+		win_flags += {.METAL}
+	}
+	win := sdl.CreateWindow("ordp - Connecting", c.int(win_w), c.int(win_h), win_flags)
+	if win == nil {
+		return false
+	}
+	defer sdl.DestroyWindow(win)
+	app_icon_apply_to_window(win)
+	dialog_win_id := sdl.GetWindowID(win)
+
+	ren: ^sdl.Renderer
+	when ODIN_OS == .Linux {
+		ren = sdl.CreateRenderer(win, "software")
+		if ren == nil {
+			ren = sdl.CreateRenderer(win, nil)
+		}
+	} else {
+		ren = sdl.CreateRenderer(win, "metal")
+		if ren == nil {
+			ren = sdl.CreateRenderer(win, nil)
+		}
+		if ren == nil {
+			ren = sdl.CreateRenderer(win, "software")
+		}
+	}
+	if ren == nil {
+		return false
+	}
+	defer sdl.DestroyRenderer(ren)
+
+	query_pix :: proc(win: ^sdl.Window, ren: ^sdl.Renderer, lw, lh: int) -> (int, int) {
+		ow, oh: c.int
+		if sdl.GetCurrentRenderOutputSize(ren, &ow, &oh) && ow > 0 && oh > 0 {
+			return int(ow), int(oh)
+		}
+		if sdl.GetWindowSizeInPixels(win, &ow, &oh) && ow > 0 && oh > 0 {
+			return int(ow), int(oh)
+		}
+		return lw, lh
+	}
+
+	pix_w, pix_h := query_pix(win, ren, win_w, win_h)
+	ui_scale := f32(pix_w) / f32(win_w)
+	tex := sdl.CreateTexture(ren, .ARGB8888, .STREAMING, c.int(pix_w), c.int(pix_h))
+	if tex == nil {
+		return false
+	}
+	_ = sdl.SetTextureScaleMode(tex, .NEAREST)
+	defer if tex != nil { sdl.DestroyTexture(tex) }
+
+	canvas_mem := make([]u8, pix_w * pix_h * 4)
+	defer if canvas_mem != nil { delete(canvas_mem) }
+	cv := Canvas{pixels = canvas_mem, w = pix_w, h = pix_h, scale = ui_scale}
+
+	cancel_w :: 92
+	cancel_h :: 32
+	cancel_rect := sdl.Rect{x = c.int(win_w - 20 - cancel_w), y = c.int(win_h - 46), w = cancel_w, h = cancel_h}
+
+	target_str := fmt.aprintf("%s:%d", host, port if port != 0 else 3389)
+	defer delete(target_str)
+
+	start_tick := time.tick_now()
+	last_step := -1
+	dirty := true
+	hover_cancel := false
+	has_pending_ev := false
+	pending_ev: sdl.Event
+
+	for {
+		free_all(context.temp_allocator)
+		clear_ui_wake_pending()
+		if on_tick != nil {
+			on_tick(on_tick_data)
+		}
+		if is_done != nil && is_done(on_tick_data) {
+			return false
+		}
+
+		ev: sdl.Event
+		had_other_ev := false
+		for {
+			if has_pending_ev {
+				ev = pending_ev
+				has_pending_ev = false
+			} else if !sdl.PollEvent(&ev) {
+				break
+			}
+			if is_ui_wake_event(&ev) {
+				continue
+			}
+			ev_win := event_window_id(&ev)
+			if (ev_win != 0 && ev_win != dialog_win_id) || ev.type == .CLIPBOARD_UPDATE {
+				if on_other_event != nil {
+					on_other_event(on_tick_data, &ev)
+					had_other_ev = true
+				}
+				continue
+			}
+			#partial switch ev.type {
+			case .QUIT, .WINDOW_CLOSE_REQUESTED:
+				return true
+			case .WINDOW_EXPOSED, .WINDOW_RESIZED, .WINDOW_FOCUS_GAINED,
+			     .WINDOW_PIXEL_SIZE_CHANGED, .WINDOW_DISPLAY_SCALE_CHANGED:
+				dirty = true
+			case .KEY_DOWN:
+				if ev.key.key == sdl.K_ESCAPE {
+					return true
+				}
+			case .MOUSE_MOTION:
+				next_h := point_in_rect(int(ev.motion.x), int(ev.motion.y), cancel_rect)
+				if next_h != hover_cancel {
+					hover_cancel = next_h
+					dirty = true
+				}
+			case .WINDOW_MOUSE_LEAVE:
+				if hover_cancel {
+					hover_cancel = false
+					dirty = true
+				}
+			case .MOUSE_BUTTON_DOWN:
+				if ev.button.button == sdl.BUTTON_LEFT && point_in_rect(int(ev.button.x), int(ev.button.y), cancel_rect) {
+					return true
+				}
+			}
+		}
+
+		if is_done != nil && is_done(on_tick_data) {
+			return false
+		}
+
+		step := (int(time.duration_milliseconds(time.tick_since(start_tick))) / 300) % 4
+		if step != last_step {
+			last_step = step
+			dirty = true
+		}
+
+		cur_pw, cur_ph := query_pix(win, ren, win_w, win_h)
+		if cur_pw != pix_w || cur_ph != pix_h {
+			pix_w = cur_pw
+			pix_h = cur_ph
+			ui_scale = f32(pix_w) / f32(win_w)
+			if tex != nil {
+				sdl.DestroyTexture(tex)
+			}
+			delete(canvas_mem)
+			tex = sdl.CreateTexture(ren, .ARGB8888, .STREAMING, c.int(pix_w), c.int(pix_h))
+			if tex != nil {
+				_ = sdl.SetTextureScaleMode(tex, .NEAREST)
+			}
+			canvas_mem = make([]u8, pix_w * pix_h * 4)
+			cv = Canvas{pixels = canvas_mem, w = pix_w, h = pix_h, scale = ui_scale}
+			dirty = true
+		}
+
+		if dirty {
+			dirty = false
+			canvas_clear(&cv, 28, 29, 36)
+			canvas_draw_app_icon(&cv, 20, 20, 40)
+
+			dots := [4]string{"", ".", "..", "..."}
+			hdr := fmt.tprintf("Connecting%s", dots[step])
+			_ = draw_text_aa(&cv, font, 72, 22, 17, hdr, 238, 241, 248, win_w - 20)
+			_ = draw_text_aa(&cv, font, 72, 46, 13, target_str, 156, 166, 186, win_w - 20)
+
+			rx, ry, rw, rh := int(cancel_rect.x), int(cancel_rect.y), int(cancel_rect.w), int(cancel_rect.h)
+			if hover_cancel {
+				canvas_fill_rounded_rect(&cv, rx, ry, rw, rh, 5.0, 74, 79, 98)
+			} else {
+				canvas_fill_rounded_rect(&cv, rx, ry, rw, rh, 5.0, 56, 59, 72)
+			}
+			tw := measure_text_px(font, 14, "Cancel")
+			_ = draw_text_aa(&cv, font, rx + max((rw - tw) / 2, 4), ry + 8, 14, "Cancel", 232, 236, 246, rx + rw - 4)
+
+			if tex != nil {
+				_ = sdl.UpdateTexture(tex, nil, raw_data(cv.pixels), c.int(cv.w * 4))
+				_ = sdl.RenderTexture(ren, tex, nil, nil)
+				_ = sdl.RenderPresent(ren)
+			}
+		}
+
+		if had_other_ev && on_tick != nil {
+			on_tick(on_tick_data)
+		}
+		if !has_pending_ev {
+			wait_ev: sdl.Event
+			if sdl.WaitEventTimeout(&wait_ev, 50) && !is_ui_wake_event(&wait_ev) {
+				pending_ev = wait_ev
+				has_pending_ev = true
+			}
+		}
+	}
 }
 
 // Show a clean, compact "About ordp" info dialog with logo, bold title, and clickable GitHub repo link.
@@ -2155,6 +2456,7 @@ show_about_dialog :: proc(
 	font: ^Dialog_Font,
 	on_tick: proc(user_data: rawptr) = nil,
 	on_tick_data: rawptr = nil,
+	on_other_event: proc(user_data: rawptr, ev: ^sdl.Event) = nil,
 ) {
 	if !sdl_video_ensure_init(false) {
 		return
@@ -2238,9 +2540,12 @@ show_about_dialog :: proc(
 	dirty := true
 	hover_link := false
 	hover_close := false
+	has_pending_ev := false
+	pending_ev: sdl.Event
 
 	for !done {
 		free_all(context.temp_allocator)
+		clear_ui_wake_pending()
 		if on_tick != nil {
 			on_tick(on_tick_data)
 		}
@@ -2253,9 +2558,23 @@ show_about_dialog :: proc(
 		}
 
 		ev: sdl.Event
-		for sdl.PollEvent(&ev) {
+		had_other_ev := false
+		for {
+			if has_pending_ev {
+				ev = pending_ev
+				has_pending_ev = false
+			} else if !sdl.PollEvent(&ev) {
+				break
+			}
+			if is_ui_wake_event(&ev) {
+				continue
+			}
 			ev_win := event_window_id(&ev)
-			if ev_win != 0 && ev_win != dialog_win_id {
+			if (ev_win != 0 && ev_win != dialog_win_id) || ev.type == .CLIPBOARD_UPDATE {
+				if on_other_event != nil {
+					on_other_event(on_tick_data, &ev)
+					had_other_ev = true
+				}
 				continue
 			}
 			#partial switch ev.type {
@@ -2372,6 +2691,15 @@ show_about_dialog :: proc(
 			}
 		}
 
-		time.sleep(16 * time.Millisecond)
+		if had_other_ev && on_tick != nil {
+			on_tick(on_tick_data)
+		}
+		if !done && !has_pending_ev {
+			wait_ev: sdl.Event
+			if sdl.WaitEventTimeout(&wait_ev, 50) && !is_ui_wake_event(&wait_ev) {
+				pending_ev = wait_ev
+				has_pending_ev = true
+			}
+		}
 	}
 }

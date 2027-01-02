@@ -27,9 +27,40 @@ import "wire"
 // Handshake Blocking Helpers & Non-Blocking Stream Frame Reader
 // ============================================================================
 
-read_tpkt_blocking :: proc(tr: ^tls.Transport, allocator := context.allocator) -> (body: []u8, ok: bool) {
+read_exact_cancellable :: proc(tr: ^tls.Transport, buf: []u8, cancel_flag: ^bool = nil) -> tls.Error {
+	if cancel_flag == nil {
+		return tls.transport_read_exact(tr, buf)
+	}
+	total := 0
+	waited_ms := 0
+	for total < len(buf) {
+		if sync.atomic_load(cancel_flag) {
+			return .IO_Error
+		}
+		ready, _ := tls.transport_poll_with_wake(tr, -1, 100)
+		if !ready {
+			waited_ms += 100
+			if waited_ms >= 10000 {
+				return .IO_Error
+			}
+			continue
+		}
+		waited_ms = 0
+		n, err := tls.transport_read(tr, buf[total:])
+		if err == .Would_Block {
+			continue
+		}
+		if err != .None {
+			return err
+		}
+		total += n
+	}
+	return .None
+}
+
+read_tpkt_blocking :: proc(tr: ^tls.Transport, allocator := context.allocator, cancel_flag: ^bool = nil) -> (body: []u8, ok: bool) {
 	hdr: [4]u8
-	if rerr := tls.transport_read_exact(tr, hdr[:]); rerr != .None {
+	if rerr := read_exact_cancellable(tr, hdr[:], cancel_flag); rerr != .None {
 		if tr.verbose {
 			fmt.eprintf("[tpkt] read header failed: %v\n", rerr)
 		}
@@ -46,7 +77,7 @@ read_tpkt_blocking :: proc(tr: ^tls.Transport, allocator := context.allocator) -
 		return nil, false
 	}
 	body = make([]u8, total_len - 4, allocator)
-	if rerr := tls.transport_read_exact(tr, body); rerr != .None {
+	if rerr := read_exact_cancellable(tr, body, cancel_flag); rerr != .None {
 		if tr.verbose {
 			fmt.eprintf("[tpkt] read body (%d bytes) failed: %v\n", len(body), rerr)
 		}
@@ -56,9 +87,9 @@ read_tpkt_blocking :: proc(tr: ^tls.Transport, allocator := context.allocator) -
 	return body, true
 }
 
-read_der_pdu_blocking :: proc(tr: ^tls.Transport, allocator := context.allocator) -> (raw: []u8, ok: bool) {
+read_der_pdu_blocking :: proc(tr: ^tls.Transport, allocator := context.allocator, cancel_flag: ^bool = nil) -> (raw: []u8, ok: bool) {
 	prefix: [2]u8
-	if rerr := tls.transport_read_exact(tr, prefix[:]); rerr != .None {
+	if rerr := read_exact_cancellable(tr, prefix[:], cancel_flag); rerr != .None {
 		if tr.verbose {
 			fmt.eprintf("[credssp] read DER header failed: %v (server may have closed connection)\n", rerr)
 		}
@@ -84,7 +115,7 @@ read_der_pdu_blocking :: proc(tr: ^tls.Transport, allocator := context.allocator
 			return nil, false
 		}
 		lbytes: [4]u8
-		if tls.transport_read_exact(tr, lbytes[:nlen]) != .None {
+		if read_exact_cancellable(tr, lbytes[:nlen], cancel_flag) != .None {
 			wire.write_buf_destroy(&buf)
 			return nil, false
 		}
@@ -96,7 +127,7 @@ read_der_pdu_blocking :: proc(tr: ^tls.Transport, allocator := context.allocator
 
 	old_len := len(buf.data)
 	resize(&buf.data, old_len + body_len)
-	if tls.transport_read_exact(tr, buf.data[old_len:]) != .None {
+	if read_exact_cancellable(tr, buf.data[old_len:], cancel_flag) != .None {
 		wire.write_buf_destroy(&buf)
 		return nil, false
 	}
@@ -278,6 +309,7 @@ Session :: struct {
 	reconnect_in_flight: bool,
 	reconnect_attempt:  int,
 	reconnect_next_at:  time.Tick,
+	connected_since:    time.Tick,
 	banner_last_tick:   time.Tick,
 	disconnect_reason:  string,
 	// Isolated worker lifecycle & UI mailbox boundary
@@ -452,8 +484,9 @@ session_release_keys :: proc(s: ^Session) {
 }
 
 // Connect, perform TLS + CredSSP + MCS/GCC + Client Info + DemandActive/ConfirmActive handshake.
+// Thread-safe: performs zero SDL or App.store mutations directly. Any interactive TLS certificate
+// prompt is delegated through `cert_verify_cb`, and newly trusted fingerprints are returned in `new_pin_sha`.
 session_connect :: proc(
-	app: ^App,
 	prof: config.Profile,
 	password: string,
 	verbose: bool,
@@ -462,9 +495,18 @@ session_connect :: proc(
 	override_w := 0,
 	override_h := 0,
 	override_scale: u32 = 0,
-	allow_cert_prompt := true,
+	existing_pin := "",
+	cert_verify_cb: proc(userdata: rawptr, info: display.Cert_Prompt_Info) -> bool = nil,
+	cert_verify_data: rawptr = nil,
 	cancel_flag: ^bool = nil,
-) -> (s: ^Session, ok: bool, auth_failed: bool, err_msg: string) {
+) -> (s: ^Session, ok: bool, auth_failed: bool, err_msg: string, new_pin_sha: string) {
+	is_cancelled :: proc(cf: ^bool) -> bool {
+		return cf != nil && sync.atomic_load(cf)
+	}
+	if is_cancelled(cancel_flag) {
+		return nil, false, false, "Connection cancelled", ""
+	}
+
 	port := prof.port if prof.port != 0 else 3389
 	width, height: int
 	desktop_scale: u32
@@ -482,6 +524,7 @@ session_connect :: proc(
 	}
 
 	pinned_sha256 := ""
+	newly_pinned := false
 	defer if len(pinned_sha256) > 0 { delete(pinned_sha256) }
 
 	pq_tun: ^tls.PQ_Tunnel = nil
@@ -492,6 +535,9 @@ session_connect :: proc(
 		}
 	}
 
+	known_pin := existing_pin if len(existing_pin) > 0 else prof.cert_sha256
+	has_pin := len(known_pin) > 0
+
 	connect_host := prof.host
 	connect_port := port
 	if prof.pq_tunnel {
@@ -499,7 +545,7 @@ session_connect :: proc(
 		tun, terr := tls.pq_tunnel_connect(prof.host, port, verbose, cancel_flag)
 		if terr != .None {
 			fmt.eprintf("[ordp] PQ-TLS tunnel failed: %v\n", terr)
-			return nil, false, false, fmt.tprintf("Could not establish PQ-TLS tunnel to %s:%d (%v)", prof.host, port, terr)
+			return nil, false, false, fmt.tprintf("Could not establish PQ-TLS tunnel to %s:%d (%v)", prof.host, port, terr), ""
 		}
 		pq_tun = tun
 
@@ -517,28 +563,15 @@ session_connect :: proc(
 			sha256_owned := config.format_sha256_colon(tun.outer_tr.peer_cert_sha256, context.allocator)
 			defer delete(sha256_owned)
 
-			existing_pin: string
-			has_pin := false
-			if app != nil {
-				existing_pin, has_pin = config.store_find_cert_pin(&app.store, prof.host, port)
-			}
-			if !has_pin && len(prof.cert_sha256) > 0 {
-				existing_pin = prof.cert_sha256
-				has_pin = true
-			}
-
-			if has_pin && config.fingerprints_equal(existing_pin, sha256_owned) {
+			if has_pin && config.fingerprints_equal(known_pin, sha256_owned) {
 				if verbose {
 					fmt.printf("[tls] (%s) PQ-tunnel certificate matches pinned SHA-256\n", prof.host)
 				}
 				pinned_sha256 = strings.clone(sha256_owned)
-			} else if !allow_cert_prompt || app == nil {
+			} else if cert_verify_cb == nil {
 				fmt.eprintf("[tls] (%s) PQ-tunnel certificate mismatch during background reconnect\n", prof.host)
-				return nil, false, true, "PQ-TLS certificate changed — close tab and reconnect to verify"
+				return nil, false, true, "PQ-TLS certificate changed — close tab and reconnect to verify", ""
 			} else {
-				pinned_copy := strings.clone(existing_pin) if has_pin else ""
-				defer if len(pinned_copy) > 0 { delete(pinned_copy) }
-
 				cinfo := display.Cert_Prompt_Info {
 					host          = prof.host,
 					port          = port,
@@ -546,30 +579,25 @@ session_connect :: proc(
 					issuer        = tun.outer_tr.cert_issuer,
 					verify_error  = tun.outer_tr.cert_verify_error,
 					sha256_colon  = sha256_owned,
-					pinned_sha256 = pinned_copy,
+					pinned_sha256 = known_pin if has_pin else "",
 				}
-				accepted := display.prompt_certificate_trust(
-					cinfo,
-					shared_font = &app.font if app.font_loaded else nil,
-					on_tick = app_tick_background if len(app.windows) > 0 else nil,
-					on_tick_data = rawptr(app),
-					verbose = verbose,
-				)
+				accepted := cert_verify_cb(cert_verify_data, cinfo)
+				if is_cancelled(cancel_flag) {
+					return nil, false, false, "Connection cancelled", ""
+				}
 				if !accepted {
 					fmt.eprintf("[tls] (%s) PQ-tunnel certificate rejected by user\n", prof.host)
-					return nil, false, false, "PQ-TLS tunnel certificate rejected by user"
+					return nil, false, false, "PQ-TLS tunnel certificate rejected by user", ""
 				}
 
 				pinned_sha256 = strings.clone(sha256_owned)
-				config.store_pin_cert(&app.store, prof, pinned_sha256)
-				_ = config.store_save(&app.store)
-				fmt.printf("[tls] (%s) PQ-tunnel certificate pinned to %s\n", prof.host, app.store.path)
+				newly_pinned = true
 			}
 		}
 
 		local_port, rerr := tls.pq_tunnel_begin_relay(tun)
 		if rerr != .None {
-			return nil, false, false, fmt.tprintf("Failed to start local PQ-TLS relay (%v)", rerr)
+			return nil, false, false, fmt.tprintf("Failed to start local PQ-TLS relay (%v)", rerr), ""
 		}
 		connect_host = "127.0.0.1"
 		connect_port = local_port
@@ -578,8 +606,11 @@ session_connect :: proc(
 	fmt.printf("[ordp] connecting to %s:%d (%dx%d @ %d%%)...\n", prof.host, port, width, height, desktop_scale)
 	tr, conn_err := tls.transport_connect(connect_host, connect_port, verbose, cancel_flag)
 	if conn_err != .None {
+		if is_cancelled(cancel_flag) {
+			return nil, false, false, "Connection cancelled", ""
+		}
 		fmt.eprintf("[ordp] TCP connect failed: %v\n", conn_err)
-		return nil, false, false, fmt.tprintf("Could not connect to %s:%d (%v)", prof.host, port, conn_err)
+		return nil, false, false, fmt.tprintf("Could not connect to %s:%d (%v)", prof.host, port, conn_err), ""
 	}
 
 	// Ensure transport is closed if handshake fails before ownership transfers to `s`.
@@ -598,21 +629,27 @@ session_connect :: proc(
 	}
 
 	// 1. X.224 Connection Request -> Connection Confirm
+	if is_cancelled(cancel_flag) {
+		return nil, false, false, "Connection cancelled", ""
+	}
 	req_protos := pdu.SEC_PROTOCOL_HYBRID | pdu.SEC_PROTOCOL_SSL
 	if verbose {
 		fmt.printf("[x224] -> Connection Request (protocols=0x%x, user='%s')\n", req_protos, creds.username)
 	}
 	nego_req := pdu.encode_x224_connection_request(req_protos, creds.username, context.temp_allocator)
 	if tls.transport_write_all(&tr, nego_req) != .None {
-		return nil, false, false, "Failed to send X.224 Connection Request"
+		return nil, false, false, "Failed to send X.224 Connection Request", ""
 	}
-	cc_body, cc_ok := read_tpkt_blocking(&tr, context.temp_allocator)
+	cc_body, cc_ok := read_tpkt_blocking(&tr, context.temp_allocator, cancel_flag)
 	if !cc_ok {
-		return nil, false, false, "Failed to read X.224 Connection Confirm"
+		if is_cancelled(cancel_flag) {
+			return nil, false, false, "Connection cancelled", ""
+		}
+		return nil, false, false, "Failed to read X.224 Connection Confirm", ""
 	}
 	confirm, neg_err := pdu.decode_x224_connection_confirm(cc_body)
 	if neg_err != .None {
-		return nil, false, false, fmt.tprintf("Security negotiation failed (%v)", neg_err)
+		return nil, false, false, fmt.tprintf("Security negotiation failed (%v)", neg_err), ""
 	}
 	if verbose {
 		fmt.printf("[x224] <- Connection Confirm (selected=0x%x, flags=0x%02x)\n", confirm.selected_protocol, confirm.flags)
@@ -622,8 +659,11 @@ session_connect :: proc(
 
 	// 2. Upgrade TCP socket to TLS via OpenSSL + verify CA trust chain or pinned certificate.
 	if (confirm.selected_protocol & (pdu.SEC_PROTOCOL_SSL | pdu.SEC_PROTOCOL_HYBRID)) != 0 {
+		if is_cancelled(cancel_flag) {
+			return nil, false, false, "Connection cancelled", ""
+		}
 		if tls_err := tls.transport_upgrade_tls(&tr); tls_err != .None {
-			return nil, false, false, fmt.tprintf("TLS handshake failed (%v)", tls_err)
+			return nil, false, false, fmt.tprintf("TLS handshake failed (%v)", tls_err), ""
 		}
 		fmt.println("[ordp] TLS handshake complete")
 
@@ -641,28 +681,15 @@ session_connect :: proc(
 			sha256_owned := config.format_sha256_colon(tr.peer_cert_sha256, context.allocator)
 			defer delete(sha256_owned)
 
-			existing_pin: string
-			has_pin := false
-			if app != nil {
-				existing_pin, has_pin = config.store_find_cert_pin(&app.store, prof.host, port)
-			}
-			if !has_pin && len(prof.cert_sha256) > 0 {
-				existing_pin = prof.cert_sha256
-				has_pin = true
-			}
-
-			if has_pin && config.fingerprints_equal(existing_pin, sha256_owned) {
+			if has_pin && config.fingerprints_equal(known_pin, sha256_owned) {
 				if verbose {
 					fmt.printf("[tls] (%s) certificate matches pinned SHA-256\n", prof.host)
 				}
 				pinned_sha256 = strings.clone(sha256_owned)
-			} else if !allow_cert_prompt || app == nil {
+			} else if cert_verify_cb == nil {
 				fmt.eprintf("[tls] (%s) certificate mismatch during background reconnect\n", prof.host)
-				return nil, false, true, "Server TLS certificate changed — close tab and reconnect to verify"
+				return nil, false, true, "Server TLS certificate changed — close tab and reconnect to verify", ""
 			} else {
-				pinned_copy := strings.clone(existing_pin) if has_pin else ""
-				defer if len(pinned_copy) > 0 { delete(pinned_copy) }
-
 				cinfo := display.Cert_Prompt_Info {
 					host          = prof.host,
 					port          = port,
@@ -670,53 +697,56 @@ session_connect :: proc(
 					issuer        = tr.cert_issuer,
 					verify_error  = tr.cert_verify_error,
 					sha256_colon  = sha256_owned,
-					pinned_sha256 = pinned_copy,
+					pinned_sha256 = known_pin if has_pin else "",
 				}
-				accepted := display.prompt_certificate_trust(
-					cinfo,
-					shared_font = &app.font if app.font_loaded else nil,
-					on_tick = app_tick_background if len(app.windows) > 0 else nil,
-					on_tick_data = rawptr(app),
-					verbose = verbose,
-				)
+				accepted := cert_verify_cb(cert_verify_data, cinfo)
+				if is_cancelled(cancel_flag) {
+					return nil, false, false, "Connection cancelled", ""
+				}
 				if !accepted {
 					fmt.eprintf("[tls] (%s) certificate rejected by user\n", prof.host)
-					return nil, false, false, "TLS certificate rejected by user"
+					return nil, false, false, "TLS certificate rejected by user", ""
 				}
 
-				// User explicitly trusted this certificate -> pin in ~/.config/ordp/conns.conf immediately.
 				pinned_sha256 = strings.clone(sha256_owned)
-				config.store_pin_cert(&app.store, prof, pinned_sha256)
-				_ = config.store_save(&app.store)
-				fmt.printf("[tls] (%s) certificate pinned to %s\n", prof.host, app.store.path)
+				newly_pinned = true
 			}
 		}
 	}
 
 	// 3. CredSSP / NLA
 	if (confirm.selected_protocol & pdu.SEC_PROTOCOL_HYBRID) != 0 {
+		if is_cancelled(cancel_flag) {
+			return nil, false, false, "Connection cancelled", ""
+		}
 		provider := auth.ntlm_provider_create(creds, tr.peer_cert_sha256, tr.has_peer_cert, verbose)
 		defer auth.provider_destroy(&provider)
 
 		cssp := auth.credssp_init(provider, creds, tr.peer_pubkey, verbose)
 		var_in: []u8 = nil
 		for {
+			if is_cancelled(cancel_flag) {
+				return nil, false, false, "Connection cancelled", ""
+			}
 			out_pdu, done, cerr := auth.credssp_step(&cssp, var_in, context.temp_allocator)
 			if cerr != .None {
 				fmt.eprintf("[ordp] CredSSP failed: %v\n", cerr)
-				return nil, false, true, "Authentication failed. Please try again."
+				return nil, false, true, "Authentication failed. Please try again.", ""
 			}
 			if len(out_pdu) > 0 {
 				if tls.transport_write_all(&tr, out_pdu) != .None {
-					return nil, false, true, "Authentication failed (write error)."
+					return nil, false, true, "Authentication failed (write error).", ""
 				}
 			}
 			if done {
 				break
 			}
-			next_in, ok_in := read_der_pdu_blocking(&tr, context.temp_allocator)
+			next_in, ok_in := read_der_pdu_blocking(&tr, context.temp_allocator, cancel_flag)
 			if !ok_in {
-				return nil, false, true, "Authentication failed (server rejected credentials)."
+				if is_cancelled(cancel_flag) {
+					return nil, false, false, "Connection cancelled", ""
+				}
+				return nil, false, true, "Authentication failed (server rejected credentials).", ""
 			}
 			var_in = next_in
 		}
@@ -724,6 +754,9 @@ session_connect :: proc(
 	}
 
 	// 4. MCS Connect-Initial -> Connect-Response
+	if is_cancelled(cancel_flag) {
+		return nil, false, false, "Connection cancelled", ""
+	}
 	static_channels := make([dynamic]string, 0, 4, context.temp_allocator)
 	append(&static_channels, "drdynvc")
 	append(&static_channels, cliprdr.CHANNEL_NAME)
@@ -753,14 +786,14 @@ session_connect :: proc(
 	)
 	_ = tls.transport_write_all(&tr, ci)
 
-	cr_tpkt, cr_ok := read_tpkt_blocking(&tr, context.temp_allocator)
+	cr_tpkt, cr_ok := read_tpkt_blocking(&tr, context.temp_allocator, cancel_flag)
 	if !cr_ok {
-		return nil, false, false, "Failed to read MCS Connect-Response"
+		return nil, false, false, "Connection cancelled" if is_cancelled(cancel_flag) else "Failed to read MCS Connect-Response", ""
 	}
 	cr_x224, _ := pdu.x224_unwrap_data(cr_tpkt)
 	gcc_info, gcc_err := pdu.decode_mcs_connect_response(cr_x224)
 	if gcc_err != .None {
-		return nil, false, false, fmt.tprintf("MCS/GCC Connect-Response error: %v", gcc_err)
+		return nil, false, false, fmt.tprintf("MCS/GCC Connect-Response error: %v", gcc_err), ""
 	}
 	defer pdu.server_gcc_info_destroy(&gcc_info)
 	if verbose {
@@ -771,14 +804,14 @@ session_connect :: proc(
 	_ = tls.transport_write_all(&tr, pdu.encode_mcs_erect_domain(context.temp_allocator))
 	_ = tls.transport_write_all(&tr, pdu.encode_mcs_attach_user_request(context.temp_allocator))
 
-	au_tpkt, au_ok := read_tpkt_blocking(&tr, context.temp_allocator)
+	au_tpkt, au_ok := read_tpkt_blocking(&tr, context.temp_allocator, cancel_flag)
 	if !au_ok {
-		return nil, false, false, "Failed to read AttachUserConfirm"
+		return nil, false, false, "Connection cancelled" if is_cancelled(cancel_flag) else "Failed to read AttachUserConfirm", ""
 	}
 	au_x224, _ := pdu.x224_unwrap_data(au_tpkt)
 	user_id, au_err := pdu.decode_mcs_attach_user_confirm(au_x224)
 	if au_err != .None {
-		return nil, false, false, "Invalid AttachUserConfirm"
+		return nil, false, false, "Invalid AttachUserConfirm", ""
 	}
 
 	join_channels := make([dynamic]u16, 0, 6, context.temp_allocator)
@@ -805,18 +838,24 @@ session_connect :: proc(
 		append(&join_channels, rdpdr_chan_id)
 	}
 	for ch in join_channels {
+		if is_cancelled(cancel_flag) {
+			return nil, false, false, "Connection cancelled", ""
+		}
 		_ = tls.transport_write_all(&tr, pdu.encode_mcs_channel_join_request(user_id, ch, context.temp_allocator))
-		cj_tpkt, cj_ok := read_tpkt_blocking(&tr, context.temp_allocator)
+		cj_tpkt, cj_ok := read_tpkt_blocking(&tr, context.temp_allocator, cancel_flag)
 		if !cj_ok {
-			return nil, false, false, "ChannelJoin failed"
+			return nil, false, false, "Connection cancelled" if is_cancelled(cancel_flag) else "ChannelJoin failed", ""
 		}
 		cj_x224, _ := pdu.x224_unwrap_data(cj_tpkt)
 		if _, cj_err := pdu.decode_mcs_channel_join_confirm(cj_x224); cj_err != .None {
-			return nil, false, false, fmt.tprintf("ChannelJoinConfirm rejected channel %d", ch)
+			return nil, false, false, fmt.tprintf("ChannelJoinConfirm rejected channel %d", ch), ""
 		}
 	}
 
 	// 6. Client Info PDU (wipe packet bytes immediately after write so password is gone from memory)
+	if is_cancelled(cancel_flag) {
+		return nil, false, false, "Connection cancelled", ""
+	}
 	if verbose {
 		fmt.println("[rdp] -> Client Info PDU")
 	}
@@ -838,9 +877,12 @@ session_connect :: proc(
 	// 7. Handle Server Licensing -> Demand Active -> Confirm Active + Finalization
 	share_id: u32 = 0
 	for {
-		pkt_body, pkt_ok := read_tpkt_blocking(&tr, context.temp_allocator)
+		if is_cancelled(cancel_flag) {
+			return nil, false, false, "Connection cancelled", ""
+		}
+		pkt_body, pkt_ok := read_tpkt_blocking(&tr, context.temp_allocator, cancel_flag)
 		if !pkt_ok {
-			return nil, false, false, "Disconnected waiting for Demand Active"
+			return nil, false, false, "Connection cancelled" if is_cancelled(cancel_flag) else "Disconnected waiting for Demand Active", ""
 		}
 		x224_body, e0 := pdu.x224_unwrap_data(pkt_body)
 		if e0 != .None {
@@ -848,7 +890,7 @@ session_connect :: proc(
 		}
 		ind, e1 := pdu.decode_mcs_send_data_indication(x224_body)
 		if e1 != .None || ind.is_disconnect {
-			return nil, false, false, "Server disconnected before Demand Active"
+			return nil, false, false, "Server disconnected before Demand Active", ""
 		}
 		if sc, e2 := pdu.decode_share_control(ind.user_data); e2 == .None {
 			if sc.pdu_type == pdu.PDUTYPE_DEMANDACTIVEPDU {
@@ -910,6 +952,7 @@ session_connect :: proc(
 	s.desktop_scale = desktop_scale
 	s.stat_window_start = time.tick_now()
 	s.diag_last_refresh = s.stat_window_start
+	s.connected_since = s.stat_window_start
 	s.connected = true
 	s.verbose = verbose
 	s.share_id = share_id
@@ -919,7 +962,8 @@ session_connect :: proc(
 	}
 
 	tls.transport_set_blocking(&s.tr, false)
-	return s, true, false, ""
+	out_pin := strings.clone(pinned_sha256) if (newly_pinned && len(pinned_sha256) > 0) else ""
+	return s, true, false, "", out_pin
 }
 
 // Attach display surfaces & H.264 decoder to a connected Session using its host window's renderer.
@@ -1186,7 +1230,7 @@ app_find_window_by_id :: proc(app: ^App, id: u32) -> ^Client_Window {
 	return nil
 }
 
-// Keep existing RDP tabs rendered while a modal New Tab / New Window / Cert dialog is open.
+// Keep existing RDP tabs rendered while a Connection / Connecting / Cert / About dialog is open.
 // Each session's dedicated worker thread continues pumping network, audio, and reconnects autonomously.
 app_tick_background :: proc(userdata: rawptr) {
 	app := cast(^App)userdata
@@ -1196,10 +1240,289 @@ app_tick_background :: proc(userdata: rawptr) {
 	for wi := len(app.windows) - 1; wi >= 0; wi -= 1 {
 		cw := app.windows[wi]
 		for ti := len(cw.tabs) - 1; ti >= 0; ti -= 1 {
-			_ = session_drain_ui_events(cw.tabs[ti], app, cw)
+			s := cw.tabs[ti]
+			_ = session_drain_ui_events(s, app, cw)
+			if !s.ui_snap.connected && s.ui_snap.graceful_close {
+				was_last_tab := len(cw.tabs) == 1
+				app_close_tab(app, cw, ti)
+				if was_last_tab {
+					break
+				}
+			} else if ti == cw.active_tab && s.ui_snap.reconnecting && s.ui_snap.reconnect_auto && !s.ui_snap.reconnect_in_flight {
+				if time.tick_since(s.banner_last_tick) >= time.Second {
+					s.banner_last_tick = time.tick_now()
+					cw.host.banner_dirty = true
+				}
+			}
 		}
-		_ = app_present_window(cw)
+		if wi < len(app.windows) && app.windows[wi] == cw {
+			_ = app_present_window(cw)
+		}
 	}
+}
+
+// Route SDL events targeting any existing RDP window (mouse, keyboard, resize, focus, clipboard, tab clicks)
+// so all open windows remain smooth and interactive even while a dialog or outbound connect is active.
+app_dispatch_window_event :: proc(app: ^App, raw_ev: ^display.Raw_Event, allow_dialogs := true) {
+	wid := display.event_window_id(raw_ev)
+	cw := app_find_window_by_id(app, u32(wid))
+	active := client_window_active_session(cw)
+	active_disp := &active.disp if active != nil else nil
+	host_ptr := &cw.host if cw != nil else nil
+	if cw != nil {
+		if raw_ev.type == .MOUSE_MOTION {
+			display.window_host_tab_bar_on_motion(&cw.host, int(raw_ev.motion.x), int(raw_ev.motion.y), len(cw.tabs))
+			if cw.host.menu_open {
+				_ = display.window_host_menu_on_motion(&cw.host, int(raw_ev.motion.x), int(raw_ev.motion.y), len(cw.tabs))
+			}
+		} else if raw_ev.type == .WINDOW_MOUSE_LEAVE {
+			display.window_host_clear_bar_hover(&cw.host)
+		}
+	}
+
+	aev := display.translate_window_event(raw_ev, host_ptr, active_disp)
+	switch aev.kind {
+	case .None:
+
+	case .Quit_All:
+		app.running = false
+
+	case .Window_Close:
+		if cw != nil {
+			for w, wi in app.windows {
+				if w == cw {
+					app_destroy_window(app, wi)
+					break
+				}
+			}
+			if allow_dialogs && len(app.windows) == 0 {
+				app.running = false
+			}
+		}
+
+	case .Window_Resized:
+		if cw != nil {
+			display.window_host_close_menu(&cw.host, active_disp)
+			display.window_host_on_resize(&cw.host, aev.new_w, aev.new_h)
+			if active != nil {
+				vp_w, vp_h := display.window_host_viewport_pixels(&cw.host)
+				display.display_set_viewport_pixels(&active.disp, vp_w, vp_h)
+				active.disp.dirty = true
+				if active.lock_resolution && !cw.host.fullscreen {
+					cw.aspect_snap_pending = true
+					cw.aspect_snap_at = time.tick_now()
+				}
+			}
+			client_window_schedule_active_resize(cw)
+		}
+
+	case .Window_Focus_Gained:
+		if cw != nil {
+			app.focused_window = cw
+			app_sync_session_focus(app)
+			app_sync_menu(app)
+			if active != nil {
+				display.display_restore_cursor(&active.disp)
+				session_sync_local_clipboard(active, app)
+			}
+		}
+
+	case .Window_Focus_Lost:
+		if cw != nil {
+			display.window_host_close_menu(&cw.host, active_disp)
+			display.window_host_clear_bar_hover(&cw.host)
+		}
+		if active != nil {
+			session_release_keys(active)
+		}
+		if cw != nil && cw.host.fullscreen && cw.host.fs_bar_visible && !cw.host.fs_bar_pinned {
+			cw.host.fs_bar_visible = false
+			cw.host.hover_in_bar = false
+			cw.host.tab_bar_dirty = true
+			if active != nil {
+				active.disp.dirty = true
+			}
+		}
+
+	case .Clipboard_Update:
+		target_win := app.focused_window if app.focused_window != nil else cw
+		if s := client_window_active_session(target_win); s != nil {
+			session_sync_local_clipboard(s, app)
+		}
+
+	case .Shortcut:
+		if cw != nil {
+			if active != nil {
+				session_release_keys(active)
+			}
+			switch aev.shortcut {
+			case .None:
+			case .Toggle_Fullscreen:
+				_, _ = display.window_host_toggle_fullscreen(&cw.host)
+				if active != nil {
+					active.disp.dirty = true
+				}
+				cw.aspect_snap_pending = false
+				client_window_sync_aspect_lock(cw, !cw.host.fullscreen)
+				client_window_schedule_active_resize(cw)
+				app_sync_menu(app)
+			case .Toggle_Grab:
+				_ = display.window_host_toggle_grab(&cw.host)
+				client_window_update_title(cw)
+				app_sync_menu(app)
+			case .Toggle_Clipboard:
+				client_window_toggle_active_clipboard(cw)
+				cw.host.diag_dirty = true
+				app_sync_menu(app)
+			case .Toggle_Diag:
+				_ = display.window_host_toggle_diag(&cw.host, active_disp)
+				app_sync_menu(app)
+			case .New_Tab:
+				if allow_dialogs {
+					_ = app_open_interactive_connection(app, cw, config.profile_default(), true, false)
+					app_sync_menu(app)
+				}
+			case .New_Window:
+				if allow_dialogs {
+					_ = app_open_interactive_connection(app, cw, config.profile_default(), true, true)
+					app_sync_menu(app)
+				}
+			case .Detach_Tab:
+				app_detach_active_tab(app, cw)
+				app_sync_menu(app)
+			case .Close_Tab:
+				app_close_tab(app, cw, cw.active_tab)
+				if !allow_dialogs && len(app.windows) == 0 {
+					app.running = true
+				}
+				app_sync_menu(app)
+			case .Prev_Tab:
+				if len(cw.tabs) > 1 {
+					client_window_set_active_tab(app, cw, (cw.active_tab + len(cw.tabs) - 1) % len(cw.tabs))
+					app_sync_menu(app)
+				}
+			case .Next_Tab:
+				if len(cw.tabs) > 1 {
+					client_window_set_active_tab(app, cw, (cw.active_tab + 1) % len(cw.tabs))
+					app_sync_menu(app)
+				}
+			case .Select_Tab:
+				if aev.tab_index >= 0 && aev.tab_index < len(cw.tabs) {
+					client_window_set_active_tab(app, cw, aev.tab_index)
+					app_sync_menu(app)
+				}
+			}
+		}
+
+	case .Tab_Bar_Click:
+		if cw != nil {
+			hit := display.window_host_hit_test_tab_bar(&cw.host, aev.mouse_x, aev.mouse_y, len(cw.tabs), active_disp)
+			switch hit.kind {
+			case .None:
+			case .Select_Tab:
+				client_window_set_active_tab(app, cw, hit.tab_index)
+				app_sync_menu(app)
+			case .Close_Tab:
+				target_idx := hit.tab_index if hit.tab_index >= 0 else cw.active_tab
+				app_close_tab(app, cw, target_idx)
+				if !allow_dialogs && len(app.windows) == 0 {
+					app.running = true
+				}
+				app_sync_menu(app)
+			case .Reconnect_Tab:
+				if active != nil && active.ui_snap.reconnecting {
+					session_trigger_reconnect(active)
+					cw.host.banner_dirty = true
+				}
+			case .New_Tab:
+				if allow_dialogs {
+					if active != nil {
+						session_release_keys(active)
+					}
+					_ = app_open_interactive_connection(app, cw, config.profile_default(), true, false)
+					app_sync_menu(app)
+				}
+			case .New_Window:
+				if allow_dialogs {
+					if active != nil {
+						session_release_keys(active)
+					}
+					_ = app_open_interactive_connection(app, cw, config.profile_default(), true, true)
+					app_sync_menu(app)
+				}
+			case .Detach_Tab:
+				app_detach_active_tab(app, cw)
+				app_sync_menu(app)
+			case .Toggle_Audio_Mute:
+				if active != nil && !active.ui_snap.no_audio {
+					session_set_audio_muted(active, !active.ui_snap.audio_muted)
+					cw.host.tab_bar_dirty = true
+					cw.host.diag_dirty = true
+				}
+			case .Toggle_Mic:
+				if active != nil && active.ui_snap.mic_attached {
+					session_set_mic_enabled(active, !active.ui_snap.mic_enabled)
+					cw.host.tab_bar_dirty = true
+					cw.host.diag_dirty = true
+				}
+			case .Toggle_Grab:
+				_ = display.window_host_toggle_grab(&cw.host)
+				client_window_update_title(cw)
+				app_sync_menu(app)
+			case .Toggle_Diag:
+				_ = display.window_host_toggle_diag(&cw.host, active_disp)
+				app_sync_menu(app)
+			case .Toggle_Pin:
+				_ = display.window_host_toggle_pin(&cw.host)
+			case .Toggle_Clipboard:
+				client_window_toggle_active_clipboard(cw)
+				cw.host.diag_dirty = true
+				app_sync_menu(app)
+			case .Toggle_Lock_Resolution:
+				if active != nil {
+					active.lock_resolution = !active.lock_resolution
+					if !active.lock_resolution {
+						client_window_schedule_active_resize(cw)
+					}
+					cw.aspect_snap_pending = false
+					client_window_sync_aspect_lock(cw, true)
+					active.disp.dirty = true
+					cw.host.tab_bar_dirty = true
+					cw.host.menu_dirty = true
+					cw.host.diag_dirty = true
+				}
+			case .Toggle_Fullscreen:
+				_, _ = display.window_host_toggle_fullscreen(&cw.host)
+				if active != nil {
+					active.disp.dirty = true
+				}
+				cw.aspect_snap_pending = false
+				client_window_sync_aspect_lock(cw, !cw.host.fullscreen)
+				client_window_schedule_active_resize(cw)
+				app_sync_menu(app)
+			case .Show_About:
+				if allow_dialogs {
+					if active != nil {
+						session_release_keys(active)
+					}
+					display.show_about_dialog(&app.font, app_tick_background, app, app_handle_modal_bg_event)
+				}
+			}
+		}
+
+	case .RDP_Packet:
+		if active != nil && active.ui_snap.finalized && active.ui_snap.connected && len(aev.packet) > 0 {
+			session_send_input(active, aev.packet, raw_ev.type == .MOUSE_MOTION)
+		}
+	}
+}
+
+app_handle_modal_bg_event :: proc(userdata: rawptr, ev: ^display.Raw_Event) {
+	app := cast(^App)userdata
+	if app == nil || ev == nil || len(app.windows) == 0 {
+		return
+	}
+	app_dispatch_window_event(app, ev, allow_dialogs = false)
 }
 
 app_build_diag_snapshot :: proc(cw: ^Client_Window, s: ^Session) -> display.Diag_Snapshot {
@@ -1337,7 +1660,189 @@ app_present_window :: proc(cw: ^Client_Window) -> bool {
 	return display.window_host_present(&cw.host, active_disp, tab_infos, cw.active_tab, diag_ptr, banner_ptr)
 }
 
+// Asynchronous outbound connection job so DNS, TCP connect, TLS, CredSSP, and RDP handshakes
+// never block the main SDL UI loop or stutter mouse/keyboard events in other open RDP windows.
+Cert_Approval_Slot :: struct {
+	mu:       sync.Mutex,
+	cond:     sync.Cond,
+	pending:  bool,
+	resolved: bool,
+	accepted: bool,
+	info:     display.Cert_Prompt_Info, // Heap-cloned strings owned while pending
+}
+
+Connect_Job :: struct {
+	app:          ^App,
+	alloc:        mem.Allocator,
+	prof:         config.Profile,
+	pw_copy:      []u8,
+	existing_pin: string,
+	init_density: f32,
+	verbose:      bool,
+	cancel_flag:  bool,
+	done:         bool,
+	cert_slot:    Cert_Approval_Slot,
+	// Output fields written by worker before setting done = true
+	session:      ^Session,
+	ok:           bool,
+	auth_failed:  bool,
+	err_msg:      string,
+	new_pin_sha:  string,
+}
+
+@(private)
+cert_prompt_info_clone :: proc(info: display.Cert_Prompt_Info, allocator := context.allocator) -> display.Cert_Prompt_Info {
+	return display.Cert_Prompt_Info {
+		host          = strings.clone(info.host, allocator),
+		port          = info.port,
+		subject       = strings.clone(info.subject, allocator),
+		issuer        = strings.clone(info.issuer, allocator),
+		verify_error  = strings.clone(info.verify_error, allocator),
+		sha256_colon  = strings.clone(info.sha256_colon, allocator),
+		pinned_sha256 = strings.clone(info.pinned_sha256, allocator),
+	}
+}
+
+@(private)
+cert_prompt_info_destroy :: proc(info: ^display.Cert_Prompt_Info, allocator := context.allocator) {
+	delete(info.host, allocator)
+	delete(info.subject, allocator)
+	delete(info.issuer, allocator)
+	delete(info.verify_error, allocator)
+	delete(info.sha256_colon, allocator)
+	delete(info.pinned_sha256, allocator)
+	info^ = {}
+}
+
+@(private)
+connect_job_verify_cert_cb :: proc(userdata: rawptr, info: display.Cert_Prompt_Info) -> bool {
+	job := cast(^Connect_Job)userdata
+	if job == nil {
+		return false
+	}
+	sync.mutex_lock(&job.cert_slot.mu)
+	job.cert_slot.info = cert_prompt_info_clone(info, job.alloc)
+	job.cert_slot.pending = true
+	job.cert_slot.resolved = false
+	job.cert_slot.accepted = false
+	display.wake_ui_loop()
+
+	for !job.cert_slot.resolved && !sync.atomic_load(&job.cancel_flag) {
+		_ = sync.cond_wait_with_timeout(&job.cert_slot.cond, &job.cert_slot.mu, 50 * time.Millisecond)
+	}
+	accepted := job.cert_slot.accepted && !sync.atomic_load(&job.cancel_flag)
+	job.cert_slot.pending = false
+	job.cert_slot.resolved = false
+	cert_prompt_info_destroy(&job.cert_slot.info, job.alloc)
+	sync.mutex_unlock(&job.cert_slot.mu)
+	return accepted
+}
+
+@(private)
+connect_job_worker_proc :: proc(raw: rawptr) {
+	job := cast(^Connect_Job)raw
+	if job == nil {
+		return
+	}
+	context.allocator = job.alloc if job.alloc.procedure != nil else context.allocator
+	defer {
+		if len(job.pw_copy) > 0 {
+			mem.zero_slice(job.pw_copy)
+			delete(job.pw_copy)
+			job.pw_copy = nil
+		}
+		free_all(context.temp_allocator)
+		sync.atomic_store(&job.done, true)
+		display.wake_ui_loop()
+	}
+
+	pw_str := string(job.pw_copy)
+	s, ok, auth_failed, err_msg, new_pin := session_connect(
+		job.prof,
+		pw_str,
+		job.verbose,
+		job.init_density,
+		existing_pin = job.existing_pin,
+		cert_verify_cb = connect_job_verify_cert_cb,
+		cert_verify_data = rawptr(job),
+		cancel_flag = &job.cancel_flag,
+	)
+	job.session = s
+	job.ok = ok
+	job.auth_failed = auth_failed
+	if len(err_msg) > 0 {
+		job.err_msg = strings.clone(err_msg)
+	}
+	job.new_pin_sha = new_pin
+}
+
+@(private)
+connect_job_is_done :: proc(userdata: rawptr) -> bool {
+	job := cast(^Connect_Job)userdata
+	return job == nil || sync.atomic_load(&job.done)
+}
+
+@(private)
+connect_job_on_tick :: proc(userdata: rawptr) {
+	job := cast(^Connect_Job)userdata
+	if job == nil {
+		return
+	}
+	if job.app != nil && len(job.app.windows) > 0 {
+		app_tick_background(rawptr(job.app))
+	}
+
+	// If the background handshake needs user TLS certificate trust approval, prompt on the main thread.
+	need_prompt := false
+	info_copy: display.Cert_Prompt_Info
+	sync.mutex_lock(&job.cert_slot.mu)
+	if job.cert_slot.pending && !job.cert_slot.resolved {
+		info_copy = cert_prompt_info_clone(job.cert_slot.info, context.allocator)
+		need_prompt = true
+	}
+	sync.mutex_unlock(&job.cert_slot.mu)
+
+	if need_prompt {
+		defer cert_prompt_info_destroy(&info_copy, context.allocator)
+		app := job.app
+		accepted := display.prompt_certificate_trust(
+			info_copy,
+			shared_font = &app.font if (app != nil && app.font_loaded) else nil,
+			on_tick = app_tick_background if (app != nil && len(app.windows) > 0) else nil,
+			on_tick_data = rawptr(app),
+			on_other_event = app_handle_modal_bg_event if (app != nil && len(app.windows) > 0) else nil,
+			verbose = job.verbose,
+		)
+		sync.mutex_lock(&job.cert_slot.mu)
+		job.cert_slot.accepted = accepted
+		job.cert_slot.resolved = true
+		sync.cond_signal(&job.cert_slot.cond)
+		sync.mutex_unlock(&job.cert_slot.mu)
+	}
+}
+
+@(private)
+connect_job_on_other_event :: proc(userdata: rawptr, ev: ^display.Raw_Event) {
+	job := cast(^Connect_Job)userdata
+	if job == nil || job.app == nil {
+		return
+	}
+	app_handle_modal_bg_event(rawptr(job.app), ev)
+}
+
+@(private)
+cli_verify_cert_cb :: proc(userdata: rawptr, info: display.Cert_Prompt_Info) -> bool {
+	app := cast(^App)userdata
+	return display.prompt_certificate_trust(
+		info,
+		shared_font = &app.font if (app != nil && app.font_loaded) else nil,
+		verbose = app.verbose if app != nil else false,
+	)
+}
+
 // Open a new connection interactively (with profile picker) and attach it as a tab or separate window.
+// Outbound connection establishment runs on a background thread while existing RDP windows remain
+// fully interactive (zero mouse/keyboard stutter).
 app_open_interactive_connection :: proc(
 	app: ^App,
 	target_win: ^Client_Window,
@@ -1350,17 +1855,31 @@ app_open_interactive_connection :: proc(
 	err_msg := ""
 	defer if len(err_msg) > 0 { delete(err_msg) }
 
+	window_still_alive :: proc(app: ^App, target: ^Client_Window) -> bool {
+		if target == nil {
+			return false
+		}
+		for w in app.windows {
+			if w == target {
+				return true
+			}
+		}
+		return false
+	}
+
 	for {
+		target_alive := window_still_alive(app, target_win)
 		pr := display.prompt_connection(
 			&app.store,
 			seed,
 			show_profile_list = show_profile_list,
 			default_new_window = default_new_win,
-			allow_new_window_btn = target_win != nil,
+			allow_new_window_btn = target_alive,
 			error_msg = err_msg,
 			shared_font = &app.font if app.font_loaded else nil,
 			on_tick = app_tick_background if len(app.windows) > 0 else nil,
 			on_tick_data = rawptr(app),
+			on_other_event = app_handle_modal_bg_event if len(app.windows) > 0 else nil,
 			verbose = app.verbose,
 		)
 		if !pr.accepted {
@@ -1368,20 +1887,97 @@ app_open_interactive_connection :: proc(
 		}
 
 		pw_owned := pr.password
-		pw_str := string(pw_owned)
-		init_density: f32 = display.window_host_pixel_density(&target_win.host) if target_win != nil else (pr.display_density if pr.display_density > 0.5 else display.query_primary_display_density())
-		s, ok, _, conn_err := session_connect(app, pr.profile, pw_str, app.verbose, init_density)
-		wipe_password(&pw_owned, &pw_str)
+		target_alive = window_still_alive(app, target_win)
+		init_density: f32 = display.window_host_pixel_density(&target_win.host) if target_alive else (pr.display_density if pr.display_density > 0.5 else display.query_primary_display_density())
+
+		port := pr.profile.port if pr.profile.port != 0 else 3389
+		pin_str, has_pin := config.store_find_cert_pin(&app.store, pr.profile.host, port)
+
+		job := Connect_Job {
+			app          = app,
+			alloc        = context.allocator,
+			prof         = config.profile_clone(pr.profile),
+			pw_copy      = slice.clone(pw_owned),
+			existing_pin = strings.clone(pin_str) if has_pin else "",
+			init_density = init_density,
+			verbose      = app.verbose,
+		}
+		if len(pw_owned) > 0 {
+			mem.zero_slice(pw_owned)
+			delete(pw_owned)
+		}
+
+		th := thread.create_and_start_with_data(&job, connect_job_worker_proc)
+		cancelled := false
+		if th != nil {
+			cancelled = display.show_connecting_dialog(
+				job.prof.host,
+				port,
+				shared_font = &app.font if app.font_loaded else nil,
+				is_done = connect_job_is_done,
+				on_tick = connect_job_on_tick,
+				on_tick_data = rawptr(&job),
+				on_other_event = connect_job_on_other_event,
+			)
+			if cancelled {
+				sync.atomic_store(&job.cancel_flag, true)
+				sync.mutex_lock(&job.cert_slot.mu)
+				sync.cond_signal(&job.cert_slot.cond)
+				sync.mutex_unlock(&job.cert_slot.mu)
+			}
+			thread.join(th)
+			thread.destroy(th)
+		} else {
+			// Fallback if thread creation failed
+			connect_job_worker_proc(&job)
+		}
+
+		s := job.session
+		ok := job.ok && !cancelled && s != nil
+		conn_err := job.err_msg
+		new_pin := job.new_pin_sha
+		config.profile_destroy(&job.prof)
+		if len(job.existing_pin) > 0 {
+			delete(job.existing_pin)
+		}
+		if len(job.pw_copy) > 0 {
+			mem.zero_slice(job.pw_copy)
+			delete(job.pw_copy)
+		}
+
+		if len(new_pin) > 0 {
+			if !cancelled {
+				config.store_pin_cert(&app.store, pr.profile, new_pin)
+				_ = config.store_save(&app.store)
+				fmt.printf("[tls] (%s) certificate pinned to %s\n", pr.profile.host, app.store.path)
+			}
+			delete(new_pin)
+		}
+
+		if cancelled && s != nil {
+			session_stop_and_destroy(s)
+			s = nil
+		}
 
 		if !ok {
 			if len(err_msg) > 0 {
 				delete(err_msg)
 			}
-			err_msg = strings.clone(conn_err)
+			if cancelled {
+				err_msg = strings.clone("Connection cancelled.")
+			} else {
+				err_msg = strings.clone(conn_err if len(conn_err) > 0 else "Connection failed.")
+			}
+			if len(conn_err) > 0 {
+				delete(conn_err)
+			}
 			free_all(context.temp_allocator)
 			config.profile_destroy(&seed)
 			seed = pr.profile
 			continue
+		}
+		if len(conn_err) > 0 {
+			delete(conn_err)
 		}
 		free_all(context.temp_allocator)
 
@@ -1392,7 +1988,7 @@ app_open_interactive_connection :: proc(
 
 		app_ensure_audio_init(app, !s.no_audio || s.mic_attached)
 
-		dest_win := target_win
+		dest_win := target_win if window_still_alive(app, target_win) else nil
 		if dest_win == nil || pr.open_in_new {
 			new_win, win_ok := app_create_window(app, fmt.tprintf("ordp - %s", s.label), s.profile.width, s.profile.height, s.profile.sw_render)
 			if !win_ok {
@@ -1784,8 +2380,24 @@ main :: proc() {
 			os.exit(0)
 		}
 	} else {
-		s, ok, _, err_msg := session_connect(&app, prof_owned, password, app.verbose, display.query_primary_display_density())
+		cli_port := prof_owned.port if prof_owned.port != 0 else 3389
+		cli_pin, _ := config.store_find_cert_pin(&app.store, prof_owned.host, cli_port)
+		s, ok, _, err_msg, new_pin := session_connect(
+			prof_owned,
+			password,
+			app.verbose,
+			display.query_primary_display_density(),
+			existing_pin = cli_pin,
+			cert_verify_cb = cli_verify_cert_cb,
+			cert_verify_data = rawptr(&app),
+		)
 		wipe_password(&pw_owned, &password)
+		if len(new_pin) > 0 {
+			config.store_pin_cert(&app.store, prof_owned, new_pin)
+			_ = config.store_save(&app.store)
+			fmt.printf("[tls] (%s) certificate pinned to %s\n", prof_owned.host, app.store.path)
+			delete(new_pin)
+		}
 		if !ok {
 			fmt.eprintf("[ordp] %s\n", err_msg)
 			free_all(context.temp_allocator)
@@ -1835,8 +2447,8 @@ main :: proc() {
 					if was_last_tab {
 						break
 					}
-				} else if s.ui_snap.reconnecting && s.ui_snap.reconnect_auto && !s.ui_snap.reconnect_in_flight {
-					if time.tick_since(s.banner_last_tick) >= 500 * time.Millisecond {
+				} else if ti == cw.active_tab && s.ui_snap.reconnecting && s.ui_snap.reconnect_auto && !s.ui_snap.reconnect_in_flight {
+					if time.tick_since(s.banner_last_tick) >= time.Second {
 						s.banner_last_tick = time.tick_now()
 						cw.host.banner_dirty = true
 					}
@@ -1868,241 +2480,7 @@ main :: proc() {
 				continue
 			}
 			had_sdl_activity = true
-			wid := display.event_window_id(&raw_ev)
-			cw := app_find_window_by_id(&app, u32(wid))
-			active := client_window_active_session(cw)
-			active_disp := &active.disp if active != nil else nil
-			host_ptr := &cw.host if cw != nil else nil
-			if cw != nil {
-				if raw_ev.type == .MOUSE_MOTION {
-					display.window_host_tab_bar_on_motion(&cw.host, int(raw_ev.motion.x), int(raw_ev.motion.y), len(cw.tabs))
-					if cw.host.menu_open {
-						_ = display.window_host_menu_on_motion(&cw.host, int(raw_ev.motion.x), int(raw_ev.motion.y), len(cw.tabs))
-					}
-				} else if raw_ev.type == .WINDOW_MOUSE_LEAVE {
-					display.window_host_clear_bar_hover(&cw.host)
-				}
-			}
-
-			aev := display.translate_window_event(&raw_ev, host_ptr, active_disp)
-			switch aev.kind {
-			case .None:
-
-			case .Quit_All:
-				app.running = false
-
-			case .Window_Close:
-				if cw != nil {
-					for w, wi in app.windows {
-						if w == cw {
-							app_destroy_window(&app, wi)
-							break
-						}
-					}
-					if len(app.windows) == 0 {
-						app.running = false
-					}
-				}
-
-			case .Window_Resized:
-				if cw != nil {
-					display.window_host_close_menu(&cw.host, active_disp)
-					display.window_host_on_resize(&cw.host, aev.new_w, aev.new_h)
-					if active != nil {
-						vp_w, vp_h := display.window_host_viewport_pixels(&cw.host)
-						display.display_set_viewport_pixels(&active.disp, vp_w, vp_h)
-						active.disp.dirty = true
-						if active.lock_resolution && !cw.host.fullscreen {
-							cw.aspect_snap_pending = true
-							cw.aspect_snap_at = time.tick_now()
-						}
-					}
-					client_window_schedule_active_resize(cw)
-				}
-
-			case .Window_Focus_Gained:
-				if cw != nil {
-					app.focused_window = cw
-					app_sync_session_focus(&app)
-					app_sync_menu(&app)
-					if active != nil {
-						display.display_restore_cursor(&active.disp)
-						session_sync_local_clipboard(active, &app)
-					}
-				}
-
-			case .Window_Focus_Lost:
-				if cw != nil {
-					display.window_host_close_menu(&cw.host, active_disp)
-					display.window_host_clear_bar_hover(&cw.host)
-				}
-				if active != nil {
-					session_release_keys(active)
-				}
-				if cw != nil && cw.host.fullscreen && cw.host.fs_bar_visible && !cw.host.fs_bar_pinned {
-					cw.host.fs_bar_visible = false
-					cw.host.hover_in_bar = false
-					cw.host.tab_bar_dirty = true
-					if active != nil {
-						active.disp.dirty = true
-					}
-				}
-
-			case .Clipboard_Update:
-				target_win := app.focused_window if app.focused_window != nil else cw
-				if s := client_window_active_session(target_win); s != nil {
-					session_sync_local_clipboard(s, &app)
-				}
-
-			case .Shortcut:
-				if cw != nil {
-					if active != nil {
-						session_release_keys(active)
-					}
-					switch aev.shortcut {
-					case .None:
-					case .Toggle_Fullscreen:
-						_, _ = display.window_host_toggle_fullscreen(&cw.host)
-						if active != nil {
-							active.disp.dirty = true
-						}
-						cw.aspect_snap_pending = false
-						client_window_sync_aspect_lock(cw, !cw.host.fullscreen)
-						client_window_schedule_active_resize(cw)
-						app_sync_menu(&app)
-					case .Toggle_Grab:
-						_ = display.window_host_toggle_grab(&cw.host)
-						client_window_update_title(cw)
-						app_sync_menu(&app)
-					case .Toggle_Clipboard:
-						client_window_toggle_active_clipboard(cw)
-						cw.host.diag_dirty = true
-						app_sync_menu(&app)
-					case .Toggle_Diag:
-						_ = display.window_host_toggle_diag(&cw.host, active_disp)
-						app_sync_menu(&app)
-					case .New_Tab:
-						_ = app_open_interactive_connection(&app, cw, config.profile_default(), true, false)
-						app_sync_menu(&app)
-					case .New_Window:
-						_ = app_open_interactive_connection(&app, cw, config.profile_default(), true, true)
-						app_sync_menu(&app)
-					case .Detach_Tab:
-						app_detach_active_tab(&app, cw)
-						app_sync_menu(&app)
-					case .Close_Tab:
-						app_close_tab(&app, cw, cw.active_tab)
-						app_sync_menu(&app)
-					case .Prev_Tab:
-						if len(cw.tabs) > 1 {
-							client_window_set_active_tab(&app, cw, (cw.active_tab + len(cw.tabs) - 1) % len(cw.tabs))
-							app_sync_menu(&app)
-						}
-					case .Next_Tab:
-						if len(cw.tabs) > 1 {
-							client_window_set_active_tab(&app, cw, (cw.active_tab + 1) % len(cw.tabs))
-							app_sync_menu(&app)
-						}
-					case .Select_Tab:
-						if aev.tab_index >= 0 && aev.tab_index < len(cw.tabs) {
-							client_window_set_active_tab(&app, cw, aev.tab_index)
-							app_sync_menu(&app)
-						}
-					}
-				}
-
-			case .Tab_Bar_Click:
-				if cw != nil {
-					hit := display.window_host_hit_test_tab_bar(&cw.host, aev.mouse_x, aev.mouse_y, len(cw.tabs), active_disp)
-					switch hit.kind {
-					case .None:
-					case .Select_Tab:
-						client_window_set_active_tab(&app, cw, hit.tab_index)
-						app_sync_menu(&app)
-					case .Close_Tab:
-						target_idx := hit.tab_index if hit.tab_index >= 0 else cw.active_tab
-						app_close_tab(&app, cw, target_idx)
-						app_sync_menu(&app)
-					case .Reconnect_Tab:
-						if active != nil && active.ui_snap.reconnecting {
-							session_trigger_reconnect(active)
-							cw.host.banner_dirty = true
-						}
-					case .New_Tab:
-						if active != nil {
-							session_release_keys(active)
-						}
-						_ = app_open_interactive_connection(&app, cw, config.profile_default(), true, false)
-						app_sync_menu(&app)
-					case .New_Window:
-						if active != nil {
-							session_release_keys(active)
-						}
-						_ = app_open_interactive_connection(&app, cw, config.profile_default(), true, true)
-						app_sync_menu(&app)
-					case .Detach_Tab:
-						app_detach_active_tab(&app, cw)
-						app_sync_menu(&app)
-					case .Toggle_Audio_Mute:
-						if active != nil && !active.ui_snap.no_audio {
-							session_set_audio_muted(active, !active.ui_snap.audio_muted)
-							cw.host.tab_bar_dirty = true
-							cw.host.diag_dirty = true
-						}
-					case .Toggle_Mic:
-						if active != nil && active.ui_snap.mic_attached {
-							session_set_mic_enabled(active, !active.ui_snap.mic_enabled)
-							cw.host.tab_bar_dirty = true
-							cw.host.diag_dirty = true
-						}
-					case .Toggle_Grab:
-						_ = display.window_host_toggle_grab(&cw.host)
-						client_window_update_title(cw)
-						app_sync_menu(&app)
-					case .Toggle_Diag:
-						_ = display.window_host_toggle_diag(&cw.host, active_disp)
-						app_sync_menu(&app)
-					case .Toggle_Pin:
-						_ = display.window_host_toggle_pin(&cw.host)
-					case .Toggle_Clipboard:
-						client_window_toggle_active_clipboard(cw)
-						cw.host.diag_dirty = true
-						app_sync_menu(&app)
-					case .Toggle_Lock_Resolution:
-						if active != nil {
-							active.lock_resolution = !active.lock_resolution
-							if !active.lock_resolution {
-								client_window_schedule_active_resize(cw)
-							}
-							cw.aspect_snap_pending = false
-							client_window_sync_aspect_lock(cw, true)
-							active.disp.dirty = true
-							cw.host.tab_bar_dirty = true
-							cw.host.menu_dirty = true
-							cw.host.diag_dirty = true
-						}
-					case .Toggle_Fullscreen:
-						_, _ = display.window_host_toggle_fullscreen(&cw.host)
-						if active != nil {
-							active.disp.dirty = true
-						}
-						cw.aspect_snap_pending = false
-						client_window_sync_aspect_lock(cw, !cw.host.fullscreen)
-						client_window_schedule_active_resize(cw)
-						app_sync_menu(&app)
-					case .Show_About:
-						if active != nil {
-							session_release_keys(active)
-						}
-						display.show_about_dialog(&app.font, app_tick_background, &app)
-					}
-				}
-
-			case .RDP_Packet:
-				if active != nil && active.ui_snap.finalized && active.ui_snap.connected && len(aev.packet) > 0 {
-					session_send_input(active, aev.packet, raw_ev.type == .MOUSE_MOTION)
-				}
-			}
+			app_dispatch_window_event(&app, &raw_ev, allow_dialogs = true)
 		}
 		// 2b. Dispatch any native macOS menu bar actions (Session / View menus).
 		for {
@@ -2146,7 +2524,7 @@ main :: proc() {
 				_ = display.window_host_toggle_grab(&cw.host)
 				client_window_update_title(cw)
 			case .About:
-				display.show_about_dialog(&app.font, app_tick_background, &app)
+				display.show_about_dialog(&app.font, app_tick_background, &app, app_handle_modal_bg_event)
 			}
 			app_sync_menu(&app)
 		}

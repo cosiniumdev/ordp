@@ -1,8 +1,10 @@
 #!/usr/bin/env sh
 # Detect host OS and prepare native library paths/symlinks for ordp / ordpd:
 #   - Client (ordp):  SDL3, OpenSSL 3, FFmpeg libavcodec + libavutil
-#   - Server (ordpd): OpenSSL 3 only (use --server-only on headless hosts)
-# Writes linker flags to $LIB_DIR/ldflags (client) and $LIB_DIR/server_ldflags (server).
+#   - Server (ordpd): OpenSSL 3 only (use --server-only on headless hosts,
+#                     or --server-static to statically link OpenSSL 3)
+# Writes linker flags to $LIB_DIR/ldflags (client), $LIB_DIR/server_ldflags (server),
+# and $LIB_DIR/server_static_ldflags (static-OpenSSL server).
 
 set -eu
 
@@ -69,7 +71,7 @@ setup_macos() {
 
 	MISSING=""
 	find_dylib_dir "libssl.dylib" "openssl@3" >/dev/null || MISSING="$MISSING openssl@3"
-	if [ "$MODE" != "--server-only" ]; then
+	if [ "$MODE" != "--server-only" ] && [ "$MODE" != "--server-static" ]; then
 		find_dylib_dir "libSDL3.dylib" "sdl3" >/dev/null || MISSING="$MISSING sdl3"
 		find_dylib_dir "libavcodec.dylib" "ffmpeg" >/dev/null || MISSING="$MISSING ffmpeg"
 	fi
@@ -87,6 +89,17 @@ setup_macos() {
 	fi
 
 	SSL_LIB="$(find_dylib_dir "libssl.dylib" "openssl@3")"
+	if [ "$MODE" = "--server-static" ]; then
+		if [ ! -e "$SSL_LIB/libssl.a" ] || [ ! -e "$SSL_LIB/libcrypto.a" ]; then
+			echo "[ordp] error: missing static OpenSSL archives (libssl.a / libcrypto.a) in $SSL_LIB" >&2
+			exit 1
+		fi
+		mkdir -p "$LIB_DIR/static"
+		ln -sf "$SSL_LIB/libssl.a" "$LIB_DIR/static/libssl.a"
+		ln -sf "$SSL_LIB/libcrypto.a" "$LIB_DIR/static/libcrypto.a"
+		SERVER_LDFLAGS="-Wl,-dead_strip -L$LIB_DIR/static"
+		return 0
+	fi
 	append_server_flag "-L$SSL_LIB"
 	append_server_flag "-Wl,-rpath,$SSL_LIB"
 
@@ -131,6 +144,58 @@ setup_unix_so() {
 		return 1
 	}
 
+	if [ "$MODE" = "--server-static" ]; then
+		STATIC_DIR="$LIB_DIR/static"
+		mkdir -p "$STATIC_DIR"
+		rm -f "$STATIC_DIR/libssl.a" "$STATIC_DIR/libcrypto.a"
+
+		find_archive() {
+			name="$1"
+			for dir in $SEARCH_DIRS; do
+				[ -d "$dir" ] || continue
+				if [ -e "$dir/$name" ]; then
+					printf '%s\n' "$dir/$name"
+					return 0
+				fi
+			done
+			return 1
+		}
+
+		MISSING=""
+		SSL_A="$(find_archive "libssl.a" || true)"
+		CRYPTO_A="$(find_archive "libcrypto.a" || true)"
+		[ -n "$SSL_A" ] && ln -sf "$SSL_A" "$STATIC_DIR/libssl.a" || MISSING="$MISSING libssl.a"
+		[ -n "$CRYPTO_A" ] && ln -sf "$CRYPTO_A" "$STATIC_DIR/libcrypto.a" || MISSING="$MISSING libcrypto.a"
+
+		if [ -n "$MISSING" ]; then
+			echo "[ordp] error: missing static OpenSSL archives:$MISSING" >&2
+			if [ "$OS" = "FreeBSD" ]; then
+				echo "[ordp] FreeBSD: pkg install openssl" >&2
+			else
+				echo "[ordp] Debian/Ubuntu: sudo apt-get install libssl-dev zlib1g-dev libzstd-dev" >&2
+				echo "[ordp] Fedora:        sudo dnf install openssl-devel zlib-ng-compat-static libzstd-static" >&2
+			fi
+			exit 1
+		fi
+
+		STATIC_EXTRA=""
+		if [ -n "$(find_archive "libz.a" || true)" ]; then
+			STATIC_EXTRA="$STATIC_EXTRA -lz"
+		fi
+		if [ -n "$(find_archive "libzstd.a" || true)" ]; then
+			STATIC_EXTRA="$STATIC_EXTRA -lzstd"
+		fi
+
+		append_server_flag "-Wl,--gc-sections"
+		append_server_flag "-Wl,-s"
+		append_server_flag "-L$STATIC_DIR"
+		if [ -n "$STATIC_EXTRA" ]; then
+			append_server_flag "-Wl,-Bstatic$STATIC_EXTRA"
+			append_server_flag "-Wl,-Bdynamic"
+		fi
+		return 0
+	fi
+
 	MISSING=""
 	link_so "libssl.so" "libssl.so" "libssl.so.3" "libssl.so.30" || MISSING="$MISSING libssl3"
 	link_so "libcrypto.so" "libcrypto.so" "libcrypto.so.3" "libcrypto.so.30" || MISSING="$MISSING libcrypto3"
@@ -173,9 +238,14 @@ case "$OS" in
 		;;
 esac
 
-printf '%s\n' "$SERVER_LDFLAGS" > "$LIB_DIR/server_ldflags"
-touch "$LIB_DIR/.server_ready"
-if [ "$MODE" != "--server-only" ]; then
-	printf '%s\n' "$LDFLAGS" > "$LIB_DIR/ldflags"
-	touch "$LIB_DIR/.ready"
+if [ "$MODE" = "--server-static" ]; then
+	printf '%s\n' "$SERVER_LDFLAGS" > "$LIB_DIR/server_static_ldflags"
+	touch "$LIB_DIR/.server_static_ready"
+else
+	printf '%s\n' "$SERVER_LDFLAGS" > "$LIB_DIR/server_ldflags"
+	touch "$LIB_DIR/.server_ready"
+	if [ "$MODE" != "--server-only" ]; then
+		printf '%s\n' "$LDFLAGS" > "$LIB_DIR/ldflags"
+		touch "$LIB_DIR/.ready"
+	fi
 fi

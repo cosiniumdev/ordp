@@ -11,6 +11,7 @@ Backend_Kind :: enum {
 	Auto,
 	Xorg,
 	Xvfb,
+	Wayland,
 	MacOS,
 	Test,
 }

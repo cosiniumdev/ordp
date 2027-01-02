@@ -1,4 +1,4 @@
-.PHONY: all build debug server server-debug deps test wasm wasm-serve clean
+.PHONY: all build debug server server-debug server-static deps test wasm wasm-serve clean
 
 LIB_DIR := .lib
 ODIN_ROOT := $(shell odin root)
@@ -9,6 +9,9 @@ $(LIB_DIR)/.ready: scripts/setup_libs.sh scripts/Info.plist
 
 $(LIB_DIR)/.server_ready: scripts/setup_libs.sh
 	@sh scripts/setup_libs.sh "$(LIB_DIR)" --server-only
+
+$(LIB_DIR)/.server_static_ready: scripts/setup_libs.sh
+	@sh scripts/setup_libs.sh "$(LIB_DIR)" --server-static
 
 all: build server
 
@@ -25,6 +28,9 @@ server: $(LIB_DIR)/.server_ready
 
 server-debug: $(LIB_DIR)/.server_ready
 	odin build src/server -out:ordpd -debug -extra-linker-flags:"$$(cat $(LIB_DIR)/server_ldflags)"
+
+server-static: $(LIB_DIR)/.server_static_ready
+	odin build src/server -out:ordpd-static -o:speed -extra-linker-flags:"$$(cat $(LIB_DIR)/server_static_ldflags)"
 
 wasm:
 	@mkdir -p web
@@ -48,4 +54,4 @@ test: $(LIB_DIR)/.ready
 	odin test src/server -extra-linker-flags:"$$(cat $(LIB_DIR)/server_ldflags)"
 
 clean:
-	rm -rf ordp ordpd $(LIB_DIR) web/ordp.wasm web/odin.js web/ordp_icon.png
+	rm -rf ordp ordpd ordpd-static $(LIB_DIR) web/ordp.wasm web/odin.js web/ordp_icon.png

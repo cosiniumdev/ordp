@@ -8,7 +8,7 @@ https://github.com/user-attachments/assets/e0bbca8e-18dd-4e48-a951-c54f969a7539
 ## Components
 
 - **`ordp`**: SDL-3 based desktop client for Linux and macOS.
-- **`ordpd`**: RDP server for Linux/FreeBSD (headless X11), macOS (single-user desktop), and Windows (post-quantum TLS 1.3 RDP proxy).
+- **`ordpd`**: RDP server for Linux/FreeBSD (headless X11 & headless Wayland), macOS (single-user desktop), and Windows (post-quantum TLS 1.3 RDP proxy).
 - **`web/ordp.wasm`**: Browser RDP client using WebSocket.
 
 ## Features
@@ -25,7 +25,7 @@ https://github.com/user-attachments/assets/e0bbca8e-18dd-4e48-a951-c54f969a7539
 
 ### Server (`ordpd`)
 
-- Linux & FreeBSD: multi-session headless X11 server with TLS + PAM and CredSSP/NLA, hardware H.264 AVC420 encoding (VA-API / NVENC / `libx264`), X11 text clipboard, and audio capture.
+- Linux & FreeBSD: multi-session headless X11 (`Xorg`/`Xvfb`) and headless Wayland (`labwc`/`sway`/`wayfire` via `ext-image-copy-capture-v1`/`zwlr-screencopy-v1`, `zwlr-output-management-v1`, `zwlr-virtual-pointer-v1`, `zwp-virtual-keyboard-v1`, and `ext-data-control-v1`/`zwlr-data-control-v1`) server with TLS + PAM and CredSSP/NLA, hardware H.264 AVC420 encoding (VA-API / NVENC / `libx264`), bidirectional clipboard, and audio capture.
 - macOS: single-user current-session server using ScreenCaptureKit, Apple VideoToolbox hardware H.264 encoding, CoreGraphics input, NSPasteboard clipboard, and macOS PAM.
 - Windows: post-quantum TLS 1.3 proxy mode that detects whether local Windows Remote Desktop (`TermService`) is running and wraps it on a non-conflicting port for `ordp --pq-tunnel`.
 - Compatible with `ordp` and Windows `mstsc.exe` (direct mode), with optional `--cert-type mldsa65` post-quantum certificates on OpenSSL 3.5+.
@@ -34,7 +34,7 @@ https://github.com/user-attachments/assets/e0bbca8e-18dd-4e48-a951-c54f969a7539
 
 - [Odin](https://odin-lang.org/) compiler
 - **Client (`ordp`)**: OpenSSL 3, SDL3, FFmpeg (`libavcodec`, `libavutil`)
-- **Server (`ordpd`)**: OpenSSL 3 (compile-time); `Xorg` (`xf86-video-dummy`) or `Xvfb`, X11 shared libraries, and optional FFmpeg/`libpam`/`parec` at runtime
+- **Server (`ordpd`)**: OpenSSL 3 (compile-time); `Xorg` (`xf86-video-dummy`) / `Xvfb` (X11) or a headless wlroots Wayland compositor (`labwc`, `sway`, `wayfire`), plus optional FFmpeg/`libpam`/`libxkbcommon`/`parec` at runtime
 
 ## Build
 
